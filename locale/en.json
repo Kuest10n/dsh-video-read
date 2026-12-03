@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Video Reader",
-    "description": "Give an agent a video link or local file. It acquires the media, samples frames at a chosen fps, reads timeline subtitles, and answers with visual evidence."
+    "description": "Give an agent a video link or local file. It acquires the media, samples frames at a chosen fps, reads timeline subtitles, and when there are none it transcribes the audio track locally (ASR) or OCRs burned-in subtitles, then answers with visual and text evidence."
   }
 }
