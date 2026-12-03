@@ -277,7 +277,7 @@ async function main() {
 
   const imageCtx = fakeCtx({ modalities: ['text', 'image'] })
   apply(imageCtx.ctx, { cookieFile: '' })
-  const expectedTools = ['video_probe', 'video_frames', 'video_read', 'video_digest', 'video_ask', 'video_scenes', 'video_shots', 'video_storyboard', 'video_cache']
+  const expectedTools = ['video_probe', 'video_frames', 'video_read', 'video_digest', 'video_ask', 'video_transcript', 'video_scenes', 'video_shots', 'video_storyboard', 'video_cache']
   check('tools registered', expectedTools.every((name) => imageCtx.tools.has(name)), [...imageCtx.tools.keys()].join(', '))
 
   const exec = fakeExec(IMAGE_ROUTE)
@@ -290,6 +290,27 @@ async function main() {
   check('probe local: image route detected', probe.route.imageInput === true, JSON.stringify(probe.route))
   check('probe local: hasVideo from the real probe', probe.probe.hasVideo === true, String(probe.probe.hasVideo))
   check('probe local: resolvedAt recorded', typeof probe.probe.resolvedAt === 'string', probe.probe.resolvedAt ?? '')
+  check(
+    'probe local: subtitle status is honest',
+    ['ok', 'none', 'unavailable'].includes(probe.subtitle.status) && probe.subtitle.note !== null,
+    JSON.stringify(probe.subtitle),
+  )
+  check('probe local: recommendation is dynamic', typeof probe.recommended?.kind === 'string', JSON.stringify(probe.recommended)?.slice(0, 160))
+  check('probe local: no duplicate notes', new Set(probe.notes).size === probe.notes.length, JSON.stringify(probe.notes))
+
+  // --- video_transcript: local file without a sidecar --------------------
+  // ffmpeg exists in this environment (the rest of the suite depends on it),
+  // so ASR would actually run; instead assert the tool's contract shape by
+  // calling list_models, which never touches the network.
+  const transcriptDef = imageCtx.tools.get('video_transcript')
+  const modelList = await transcriptDef.execute({ list_models: true }, exec)
+  check('transcript: lists six models', modelList.models.length >= 6, String(modelList.models.length))
+  check('transcript: reports the active model', typeof modelList.active === 'string' && modelList.active.length > 0, modelList.active)
+  check(
+    'transcript: declares which channels are available',
+    modelList.textChannel?.asrAvailable === true && typeof modelList.textChannel?.ocrAvailable === 'boolean',
+    JSON.stringify(modelList.textChannel),
+  )
 
   // --- local read with images -------------------------------------------
   const readDef = imageCtx.tools.get('video_read')

@@ -16,7 +16,7 @@ import { extractEven, extractFrames, extractScene, resolveFfmpeg } from './lib/f
 import { rankEvidence } from './lib/ask.js'
 import { captionFrames } from './lib/caption.js'
 import { fetchDanmaku } from './lib/danmaku.js'
-import { buildSegments, renderDigestText } from './lib/digest.js'
+import { buildSegments, digestNextAction, renderDigestText } from './lib/digest.js'
 import { fetchVideoShots, materializeShots, pickShotIndices } from './lib/shots.js'
 import { buildStoryboard, renderStoryboardText } from './lib/storyboard.js'
 import { buildGrid } from './lib/grid.js'
@@ -24,6 +24,9 @@ import { detectBlackEdges } from './lib/edges.js'
 import { cacheStatus, pruneCache } from './lib/cache.js'
 import { finishRun, readSettings, startRun, updateRun } from './lib/progress.js'
 import { mountPanel, invalidateWorkspaceCacheMemo } from './lib/panel.js'
+import { asrModelChoices, asrModelStatus, downloadAsrModel, renderTranscriptText, transcribe } from './lib/asr.js'
+import { dedupeOcrCues, readCachedOcr, transcribeHardSubs, writeOcrTranscript } from './lib/ocr.js'
+import { resolveVisionRoute } from './lib/vision.js'
 import {
   clampRange,
   formatClock,
@@ -67,6 +70,21 @@ const DEFAULT_CONFIG = {
   maxCaptionFrames: 8,
   captionConcurrency: 3,
   ytdlpPath: '',
+  // Text channels (0.6): local ASR and hard-subtitle OCR.
+  asrEnabled: true,
+  // '' = pick the best model already on disk, else download `small`.
+  asrModel: '',
+  asrLanguage: 'auto',
+  asrThreads: 4,
+  asrTranslate: false,
+  ocrEnabled: true,
+  // auto = local tesseract when installed, else the vision model.
+  ocrEngine: 'auto',
+  ocrFps: 0.5,
+  maxOcrFrames: 24,
+  ocrLanguages: 'chi_sim+eng',
+  // Prefer a newer system ffmpeg over the pinned 4.1.0 bundle.
+  preferSystemFfmpeg: true,
   // Contact sheet ("grid") mode: one image for the whole sample.
   gridCellWidth: 320,
   gridCellHeight: 240,
@@ -229,18 +247,58 @@ function publicSource(meta) {
   }
 }
 
-function baseValue(meta, extra) {
+/**
+ * Merge note lists without repeating the same sentence.
+ *
+ * Several tools built their result as `[...meta.notes, ...extra.notes]` where
+ * extra already contained meta.notes, so every note printed twice.
+ */
+function dedupeNotes(...lists) {
+  const seen = new Set()
+  const out = []
+  for (const list of lists) {
+    for (const note of Array.isArray(list) ? list : []) {
+      const text = String(note ?? '').trim()
+      if (!text || seen.has(text)) continue
+      seen.add(text)
+      out.push(text)
+    }
+  }
+  return out
+}
+
+function subtitleValue(meta) {
   const cues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
+  const status = meta.subtitles?.status ?? (cues.length ? 'ok' : meta.subtitles?.reason ? 'unavailable' : 'unknown')
+  const source = meta.subtitles?.source ?? (meta.kind === 'bilibili' ? 'bilibili-subtitle-api' : 'sidecar-file')
+  // `note` is a promise to the model: it explains WHY there is no text. A null
+  // here used to read as "this video truly has no subtitles" even when the
+  // request never left the process, so every branch now produces a sentence.
+  const note =
+    meta.subtitles?.note ??
+    (cues.length
+      ? `${cues.length} subtitle cue(s) from ${source}`
+      : status === 'unavailable'
+        ? `subtitles are unavailable from ${source}`
+        : 'no subtitle track was found')
+  return {
+    // Never guess the origin: a Bilibili video whose subtitle call failed is not
+    // served by 'bilibili-subtitle-api', it simply has no text yet.
+    source,
+    status,
+    reason: meta.subtitles?.reason ?? (cues.length ? null : 'no-subs'),
+    languages: meta.subtitles?.languages ?? [],
+    count: cues.length,
+    note,
+  }
+}
+
+function baseValue(meta, extra) {
   return {
     ok: true,
     source: publicSource(meta),
-    subtitle: {
-      source: meta.subtitles?.source ?? (meta.kind === 'bilibili' ? 'bilibili-subtitle-api' : 'sidecar-file'),
-      languages: meta.subtitles?.languages ?? [],
-      count: cues.length,
-      note: meta.subtitles?.note ?? null,
-    },
-    notes: [...(meta.notes ?? []), ...(extra.notes ?? [])],
+    subtitle: subtitleValue(meta),
+    notes: dedupeNotes(meta.notes, extra.notes),
     ...(extra.value ?? {}),
   }
 }
@@ -792,57 +850,143 @@ async function captureInner(options) {
   return value
 }
 
+/**
+ * Build a recommendation that reflects *this* video and *this* route.
+ *
+ * A static template that suggests 1 fps sampling for a subtitle-less talk is
+ * advice that cannot work: the model follows it, burns 32 image slots, and
+ * learns nothing. Every branch below is a decision the caller can act on.
+ */
+function buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }) {
+  const cues = subtitle.count
+  const hasAudio = meta.hasAudio ?? meta.streams?.hasAudio ?? null
+  const hasVideo = meta.hasVideo ?? meta.streams?.hasVideo ?? null
+  const vision = Boolean(route.capable)
+  const captionRoute = resolveVisionRoute({ cfg, route })
+  const asrReady = Boolean(cfg.asrEnabled !== false) && hasAudio !== false
+
+  const steps = []
+  let nextTool = null
+  let kind = 'visual'
+
+  if (cues > 0) {
+    kind = 'text+visual'
+    steps.push(`This video has ${cues} subtitle cue(s): call video_digest first (cheap text timeline), then video_ask to jump to specific moments.`)
+    nextTool = 'video_digest'
+    if (vision) steps.push('For anything the words do not cover, call video_frames mode="grid" with 8-16 samples instead of 1 fps.')
+    else steps.push('Your route is text-only: stay on video_digest/video_ask, or configure a vision model for visual questions.')
+  } else if (hasVideo === false) {
+    kind = 'audio-only'
+    steps.push('playurl returned no video stream (VIP/purchase/region lock), so frame sampling cannot work here.')
+    if (asrReady) {
+      steps.push('Use video_transcript to transcribe the audio track instead.')
+      nextTool = 'video_transcript'
+    }
+  } else if (asrReady && subtitle.reason !== 'not-checked') {
+    // The common case the old template got wrong: a talk with no subtitle track.
+    kind = 'needs-text-channel'
+    steps.push(
+      'No subtitle track: call video_transcript (ASR) to get a real timestamped transcript before sampling frames. ' +
+        'For burned-in captions use video_transcript with mode="ocr".',
+    )
+    nextTool = 'video_transcript'
+    if (vision) steps.push('After the transcript, use video_frames mode="times" only at the moments you actually need to see.')
+    else steps.push('Your route is text-only, so the transcript is the whole answer; do not spend calls on frames.')
+  } else if (!hasAudio && vision) {
+    kind = 'visual-only'
+    steps.push('This video has no audio track: read it visually with video_frames mode="grid" (or video_storyboard for shots).')
+    nextTool = 'video_frames'
+  } else {
+    steps.push('Call video_probe again after configuring a cookie or a vision route, or pass a local file that already has subtitles.')
+    nextTool = vision ? 'video_frames' : 'video_digest'
+  }
+
+  if (!ffmpeg.available) steps.push('ffmpeg is unavailable, so no frame can be sampled: set ffmpegPath or allow autoDownloadFfmpeg.')
+  if (hasVideo === false) steps.push('Frame tools will fail on this source; prefer the text channels.')
+
+  return {
+    kind,
+    nextTool,
+    steps,
+    fpsHint:
+      cues > 0
+        ? 'Prefer the transcript; when you do sample, 0.5-1 fps with mode="grid" is enough for context.'
+        : 'Default 1 fps is right for speech content; use 2-5 fps only for fast visual action, and mode="times" for targeted moments.',
+    note: 'Max 32 frames per call. video_read is the one-shot wrapper; video_frames is the controllable one.',
+    modelFit: vision
+      ? {
+          kind: 'image+text',
+          use: 'The routed model can see frames: video_read for a short clip, video_frames mode="grid" to sample many moments into one image, video_storyboard for a shot-by-shot view.',
+          captionModel: captionRoute ? `${captionRoute.provider}/${captionRoute.model}` : null,
+        }
+      : {
+          kind: 'text-only',
+          use:
+            'The routed model cannot see images. Use video_digest and video_transcript (ASR/OCR) first; frames are still written to disk but returned as text diagnostics only. ' +
+            'Select an image-capable model in the Video Reader settings panel to enable the caption bridge.',
+          captionModel: captionRoute ? `${captionRoute.provider}/${captionRoute.model}` : null,
+          captionBridgeEnabled: Boolean(captionRoute),
+        },
+    textChannel: {
+      asrAvailable: asrReady,
+      ocrAvailable: Boolean(captionRoute) || Boolean(cfg.ocrEngine === 'local'),
+      // Say what the user gets, not what the plugin wishes it had.
+      hint: cues
+        ? null
+        : asrReady
+          ? 'video_transcript runs whisper.cpp locally on the audio track; no upload, no extra cost.'
+          : 'No audio track was detected, so ASR cannot help; OCR reads burned-in captions instead.',
+    },
+    edgesHint:
+      'Leading/trailing black frames are skipped automatically (skipBlackEdges="auto"); pass trim_head/trim_tail to override.',
+  }
+}
+
 function probeValue(meta, route, cfg = {}) {
   const cues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
   const sample = formatTimeline(cues, { maxCues: 20, maxChars: 4_000 })
-  const captionProvider = String(cfg.captionProvider ?? '').trim()
-  const captionModelId = String(cfg.captionModel ?? '').trim()
-  const captionModel = captionProvider && captionModelId ? `${captionProvider}/${captionModelId}` : null
-  const modelFit = route.capable
+  const subtitle = subtitleValue(meta)
+  const ffmpeg = meta.ffmpeg
     ? {
-        kind: 'image+text',
-        use: 'The routed model can see frames: call video_read for a short clip, video_frames mode="grid" to sample many moments into one image, or video_storyboard for a shot-by-shot view.',
-        captionModel,
+        available: Boolean(meta.ffmpeg.available),
+        version: meta.ffmpeg.version ?? null,
+        origin: meta.ffmpeg.origin ?? null,
+        note: meta.ffmpeg.note ?? null,
       }
-    : {
-        kind: 'text-only',
-        use:
-          'The routed model cannot see images. Use video_digest (subtitle/danmaku text timeline) and video_ask (retrieve moments) first; ' +
-          'Frames are still written to disk but returned as text diagnostics only. ' +
-          'Select an image-capable model in the Video Reader settings panel to enable the C1 caption bridge, which turns sampled frames into text descriptions.',
-        captionModel,
-        captionBridgeEnabled: Boolean(captionModel),
-      }
+    : { available: false, version: null, origin: null, note: 'ffmpeg status unknown' }
   return {
     ok: true,
-    source: publicSource(meta),
+    source: {
+      ...publicSource(meta),
+      // A probe on an already-downloaded video must expose the cached file, or
+      // the caller has no way to know it can skip the download.
+      mediaFile: meta.filePath ?? meta.cachedFile ?? null,
+      cached: meta.cached ?? false,
+    },
     probe: {
       kind: meta.kind,
       durationSec: meta.durationSec,
       durationLabel: formatClock(meta.durationSec),
       width: meta.width ?? null,
       height: meta.height ?? null,
-      hasAudio: meta.hasAudio ?? null,
-      hasVideo: meta.hasVideo ?? null,
+      hasAudio: meta.hasAudio ?? meta.streams?.hasAudio ?? null,
+      hasVideo: meta.hasVideo ?? meta.streams?.hasVideo ?? null,
+      streams: meta.streams ?? null,
       artwork: meta.cover ?? null,
       page: meta.page ?? null,
       pageCount: meta.pageCount ?? null,
       part: meta.part ?? null,
       publishedAt: meta.publishedAt ?? null,
-      mediaFile: meta.filePath ?? null,
+      mediaFile: meta.filePath ?? meta.cachedFile ?? null,
       resolvedAt: meta.resolvedAt ?? null,
-      cached: meta.cached ?? null,
+      cached: meta.cached ?? false,
       sizeBytes: meta.sizeBytes ?? null,
     },
     subtitle: {
-      languages: meta.subtitles?.languages ?? [],
-      count: cues.length,
-      note: meta.subtitles?.note ?? null,
+      ...subtitle,
       firstLines: sample.lines,
     },
-    ffmpeg: meta.ffmpeg
-      ? { available: Boolean(meta.ffmpeg.available), version: meta.ffmpeg.version ?? null, note: meta.ffmpeg.note ?? null }
-      : { available: false, version: null, note: 'ffmpeg status unknown' },
+    ffmpeg,
     route: {
       provider: route.provider ?? null,
       model: route.model ?? null,
@@ -854,13 +998,7 @@ function probeValue(meta, route, cfg = {}) {
           ? 'the routed model declares video input, but DSH content blocks still have no video type; dsh-video-read returns sampled frames instead, which is the honest fallback'
           : null,
     },
-    recommended: {
-      fpsHint: 'Default 1 fps is usually right for speech content; use 2-5 fps for fast visual action and mode="times" for targeted moments.',
-      note: 'Then call video_read (or video_frames) with start/end to bound the sampled range. Max 32 frames per call.',
-      modelFit,
-      edgesHint:
-        'Leading/trailing black frames are skipped automatically (skipBlackEdges="auto"); pass trim_head/trim_tail to override.',
-    },
+    recommended: buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }),
     notes: meta.notes ?? [],
   }
 }
@@ -1106,7 +1244,7 @@ function digestTool(ctx, cfg) {
           artifactsDir: meta.artifactsDir ?? null,
           title: meta.title ?? null,
         })
-        const cues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
+        const officialCues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
         const notes = [...(meta.notes ?? [])]
         let danmaku = { count: 0, total: 0, lines: [], note: null }
         if (args?.include_danmaku !== false && meta.kind === 'bilibili' && meta.cid) {
@@ -1115,6 +1253,19 @@ function digestTool(ctx, cfg) {
             danmaku = await fetchDanmaku({ cid: meta.cid, signal: exec?.signal })
           } catch (error) {
             notes.push(`danmaku unavailable: ${error.message}`)
+          }
+        }
+        // No official subtitle track: reuse a transcript an earlier
+        // video_transcript call already wrote. Reading it is free; re-running
+        // whisper here would make video_digest slow and surprising.
+        let cues = officialCues
+        let textSource = officialCues.length ? meta.subtitles?.source ?? 'subtitle' : null
+        if (!cues.length && meta.artifactsDir) {
+          const reused = await readReusableTranscript(meta.artifactsDir)
+          if (reused?.cues?.length) {
+            cues = reused.cues
+            textSource = reused.source
+            notes.push(`reused an existing transcript (${reused.cues.length} line(s)) from ${reused.path}`)
           }
         }
         const { start, end } = boundedRange(args, meta.durationSec)
@@ -1126,37 +1277,73 @@ function digestTool(ctx, cfg) {
           segmentSeconds: boundedNumber(args?.segment_seconds, cfg.digestSegmentSeconds, 10, 3600),
           maxSegments: Math.round(boundedNumber(args?.max_segments, cfg.maxDigestSegments, 1, 50)),
         })
+        const route = await imageRoute(ctx, exec)
+        const nextAction = digestNextAction({
+          sourceKind: meta.kind,
+          hasSubtitle: built.totalCues > 0,
+          hasDanmaku: built.totalDanmaku > 0,
+          subtitleReason: meta.subtitles?.reason ?? (built.totalCues ? null : 'no-subs'),
+          hasAudio: meta.hasAudio ?? meta.streams?.hasAudio ?? null,
+          visionAvailable: Boolean(route.capable),
+        })
         const value = baseValue(meta, {
           notes: [...notes, ...(danmaku.note ? [danmaku.note] : []), ...(meta.subtitles?.note ? [meta.subtitles.note] : [])],
           value: {
             range: { start, end },
-            evidenceStatus: built.totalCues || built.totalDanmaku ? 'ready' : 'no-text-evidence',
-            nextAction: built.totalCues ? null : 'Use video_frames or video_shots to inspect the visuals; text-only summary cannot infer visual-only content.',
+            evidenceStatus: built.totalCues ? 'ready' : built.totalDanmaku ? 'danmaku-only' : 'no-text-evidence',
+            textSource,
+            nextAction,
             segments: built.segments,
             segmentSeconds: built.segmentSeconds,
             totalCues: built.totalCues,
             totalDanmaku: built.totalDanmaku,
+            coveredUntilSec: built.coveredUntilSec,
             danmaku: { count: danmaku.count, note: danmaku.note },
-        },
-      })
-      value.digestText = renderDigestText({
-        source: value.source,
-        segments: built.segments,
-        segmentSeconds: built.segmentSeconds,
-        totalCues: built.totalCues,
-        totalDanmaku: built.totalDanmaku,
-        coveredUntilSec: built.coveredUntilSec,
-        evidenceNote: value.nextAction,
-        notes: value.notes,
-      })
-      finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
-      return value
-    } catch (error) {
-      finishRun(progress, { ok: false, error })
-      throw error
-    }
+          },
+        })
+        value.digestText = renderDigestText({
+          source: value.source,
+          segments: built.segments,
+          segmentSeconds: built.segmentSeconds,
+          totalCues: built.totalCues,
+          totalDanmaku: built.totalDanmaku,
+          coveredUntilSec: built.coveredUntilSec,
+          evidenceNote: value.nextAction,
+          notes: value.notes,
+        })
+        finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
+        return value
+      } catch (error) {
+        finishRun(progress, { ok: false, error })
+        throw error
+      }
     },
   }
+}
+
+/**
+ * Read a transcript written by an earlier video_transcript run.
+ * ASR wins over OCR: real speech beats a machine reading of pixels.
+ */
+async function readReusableTranscript(artifactsDir) {
+  const candidates = [
+    { file: join(artifactsDir, 'transcript', 'transcript.json'), kind: 'asr' },
+    { file: join(artifactsDir, 'transcript', 'ocr.json'), kind: 'ocr' },
+  ]
+  for (const candidate of candidates) {
+    try {
+      const info = await fsStat(candidate.file)
+      if (info.size < 20) continue
+      const payload = JSON.parse(await readFile(candidate.file, 'utf8'))
+      if (!Array.isArray(payload?.cues) || !payload.cues.length) continue
+      return {
+        cues: payload.cues,
+        source: candidate.kind === 'asr' ? `asr:whisper-${payload.model ?? 'unknown'}` : `ocr:${payload.engine ?? 'vision'}`,
+        path: candidate.file,
+      }
+    } catch {}
+  }
+  return null
 }
 
 function askTool(ctx, cfg) {
@@ -1194,11 +1381,23 @@ function askTool(ctx, cfg) {
           title: meta.title ?? null,
         })
         const { start, end } = boundedRange(args, meta.durationSec)
-      const cues = (Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []).filter(
+      const officialCues = (Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []).filter(
         (cue) => Number(cue.from) >= start - 0.2 && Number(cue.from) <= end,
       )
-      let danmaku = []
       const notes = [...(meta.notes ?? [])]
+      // Same reuse rule as video_digest: an earlier transcript is evidence too,
+      // and searching it is what makes video_ask work on subtitle-less videos.
+      let cues = officialCues
+      let textSource = officialCues.length ? meta.subtitles?.source ?? 'subtitle' : null
+      if (!cues.length && meta.artifactsDir) {
+        const reused = await readReusableTranscript(meta.artifactsDir)
+        if (reused?.cues?.length) {
+          cues = reused.cues.filter((cue) => Number(cue.from) >= start - 0.2 && Number(cue.from) <= end)
+          textSource = reused.source
+          notes.push(`searched an existing transcript (${reused.cues.length} line(s)) from ${reused.path}`)
+        }
+      }
+      let danmaku = []
       if (args?.include_danmaku !== false && meta.kind === 'bilibili' && meta.cid) {
         try {
           const fetched = await fetchDanmaku({ cid: meta.cid, signal: exec?.signal })
@@ -1214,11 +1413,11 @@ function askTool(ctx, cfg) {
         limit: Number(args?.limit) || 12,
       })
       const lines = retrieved.items.map(
-        (item) => `${item.timeLabel} [${item.kind}] ${item.text} (score ${item.score})`,
+        (item) => `${item.timeLabel} [${item.kind}${item.weak ? '·weak' : ''}] ${item.text} (score ${item.score})`,
       )
       const evidenceText = [
         `Question: ${question}`,
-        `Evidence pool: ${cues.length} subtitle cue(s), ${danmaku.length} danmaku line(s)`,
+        `Evidence pool: ${cues.length} text line(s) from ${textSource ?? 'none'}, ${danmaku.length} danmaku line(s)`,
         retrieved.note ? `Note: ${retrieved.note}` : null,
         ...lines,
         lines.length ? 'Use video_frames with mode="times" and these timestamps to see the frames.' : null,
@@ -1229,6 +1428,7 @@ function askTool(ctx, cfg) {
         notes,
         value: {
           question,
+          textSource,
           retrieval: { items: retrieved.items, query: retrieved.query, note: retrieved.note },
           evidenceText,
         },
@@ -1446,6 +1646,220 @@ function storyboardTool(ctx, cfg) {
   }
 }
 
+/**
+ * The text channel: get real words out of a video that has no usable subtitle
+ * track, via local ASR (audio) and/or hard-subtitle OCR (pixels).
+ *
+ * This is the tool the user's report asked for: 14-minute talk, no subtitles,
+ * 32-frame cap, illegible 480p subtitle strip. Instead of guessing from frames,
+ * run whisper.cpp on the audio track and/or OCR the burned-in captions.
+ */
+function transcriptTool(ctx, cfg) {
+  return {
+    name: 'video_transcript',
+    description:
+      'Transcribe a video into timestamped text when it has no usable subtitle track. mode="asr" (default) runs whisper.cpp locally on the audio track; mode="ocr" OCRs burned-in hard subtitles from the bottom of the frame; mode="both" does both and merges. No upload, no per-token cost. Use this after video_probe says subtitle.count=0, then feed the text to your own reasoning, or call video_digest/video_ask which reuse it. Downloads the media once and caches the transcript next to it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'asr', 'ocr', 'both'],
+          description: 'auto (default) uses official subtitles when present, else ASR; asr/ocr force one channel; both merge them.',
+        },
+        model: {
+          type: 'string',
+          description: `whisper.cpp model id (${asrModelChoices().map((m) => m.id).join(', ')}). Default: the largest model already downloaded, else "small".`,
+        },
+        language: { type: 'string', description: 'Spoken language ISO code (zh, en, ja, …) or "auto" to detect. Default from config asrLanguage.' },
+        start: { type: 'number', description: 'Optional start second: only cues from here on are returned.' },
+        end: { type: 'number', description: 'Optional end second.' },
+        max_chars: { type: 'integer', minimum: 500, maximum: 200000, description: 'Cap the transcript text length (default 40000).' },
+        force: { type: 'boolean', description: 'Re-run transcription even when a cached transcript exists (default false).' },
+        list_models: { type: 'boolean', description: 'Only report which whisper models are installed/downloadable, then stop.' },
+      },
+      required: ['source'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render: (_args, value) => [text(value.transcriptText ?? summaryText(value))],
+    },
+    // A long talk on a slow CPU can legitimately take minutes; the caller can
+    // still abort, and the run directory records progress.
+    timeoutMs: 30 * 60_000,
+    async execute(args, exec) {
+      if (args?.list_models === true) {
+        const models = await asrModelStatus(cfg)
+        const installed = models.filter((model) => model.present)
+        const route = await imageRoute(ctx, exec)
+        return {
+          ok: true,
+          models,
+          choices: asrModelChoices(),
+          active: installed.length ? installed[installed.length - 1].id : cfg.asrModel || 'small',
+          installed: installed.map((model) => model.id),
+          textChannel: {
+            asrAvailable: Boolean(cfg.asrEnabled !== false),
+            ocrAvailable: Boolean(route.capable) || cfg.ocrEngine === 'local',
+            visionRoute: route.capable ? `${route.provider}/${route.model}` : null,
+          },
+          note: installed.length
+            ? `${installed.length} model(s) ready; ${installed[installed.length - 1].id} is used when model is omitted.`
+            : 'No ASR model is installed yet; video_transcript downloads one on first use.',
+        }
+      }
+      const source = String(args?.source ?? '').trim()
+      if (!source) throw new Error('source is required')
+      const mode = ['auto', 'asr', 'ocr', 'both'].includes(String(args?.mode)) ? String(args.mode) : 'auto'
+      const progress = startRun({ cfg, source, mode: `transcript:${mode}`, maxFrames: null })
+      try {
+        updateRun(progress, 'resolving')
+        // ASR/OCR need the bytes, so this is the one text tool that downloads.
+        const meta = await resolveSource({
+          ctx,
+          cfg,
+          cwd: sessionCwd(ctx, exec),
+          signal: exec?.signal,
+          download: true,
+          source,
+          onEvent: runtimeReporter(progress),
+        })
+        updateRun(progress, 'probing', {
+          detail: `${meta.kind}${meta.durationLabel ? ` · ${meta.durationLabel}` : ''}`,
+          artifactsDir: meta.artifactsDir ?? null,
+          title: meta.title ?? null,
+        })
+        const notes = []
+        const mediaFile = meta.filePath ?? meta.cachedFile ?? null
+        if (!mediaFile) throw new Error('the media file is not available locally, so it cannot be transcribed')
+        const outDir = meta.artifactsDir ?? meta.cacheDir
+        const official = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
+        const { start, end } = boundedRange(args, meta.durationSec)
+        const maxChars = Math.max(500, Math.min(200_000, Number(args?.max_chars) || 40_000))
+
+        let asr = null
+        let ocr = null
+        const wantsAsr = mode === 'asr' || mode === 'both' || (mode === 'auto' && !official.length)
+        const wantsOcr = mode === 'ocr' || mode === 'both'
+
+        if (wantsAsr) {
+          if (cfg.asrEnabled === false) {
+            notes.push('ASR is disabled in the plugin settings (asrEnabled=false)')
+          } else if (meta.hasAudio === false) {
+            notes.push('this video has no audio track, so ASR was skipped')
+          } else {
+            updateRun(progress, 'asr', { detail: `model ${args?.model || cfg.asrModel || 'auto'}` })
+            try {
+              asr = await transcribe(meta.ffmpeg, mediaFile, {
+                cfg,
+                model: args?.model || cfg.asrModel,
+                language: args?.language || cfg.asrLanguage || 'auto',
+                outDir,
+                force: args?.force === true,
+                signal: exec?.signal,
+                log: (line) => updateRun(progress, 'asr', { detail: line }),
+              })
+              notes.push(
+                `ASR: ${asr.cues.length} line(s) from ${asr.model} in ${(asr.elapsedMs / 1000).toFixed(1)}s` +
+                  `${asr.cached ? ' (reused the cached transcript)' : ''}` +
+                  `${asr.modelDownloaded ? ' (model downloaded now)' : ''}`,
+              )
+            } catch (error) {
+              notes.push(`ASR failed: ${error.message}`)
+            }
+          }
+        }
+
+        if (wantsOcr) {
+          if (cfg.ocrEnabled === false) {
+            notes.push('OCR is disabled in the plugin settings (ocrEnabled=false)')
+          } else {
+            updateRun(progress, 'ocr')
+            try {
+              const cached = args?.force === true ? null : await readCachedOcr(outDir)
+              if (cached?.cues?.length) {
+                ocr = { cues: cached.cues, engine: cached.engine ?? 'cached', elapsedMs: 0, frames: cached.frames ?? 0 }
+                notes.push(`OCR: reused ${cached.cues.length} cached line(s)`)
+              } else {
+                const route = await imageRoute(ctx, exec)
+                ocr = await transcribeHardSubs({
+                  ctx,
+                  cfg,
+                  ff: meta.ffmpeg,
+                  mediaFile,
+                  durationSec: meta.durationSec,
+                  outDir,
+                  route,
+                  signal: exec?.signal,
+                  log: (line) => updateRun(progress, 'ocr', { detail: line }),
+                })
+                if (ocr.cues.length) {
+                  await writeOcrTranscript(outDir, ocr.cues, { engine: ocr.engine, createdAt: new Date().toISOString() })
+                  notes.push(`OCR: ${ocr.cues.length} line(s) via ${ocr.engine} in ${(ocr.elapsedMs / 1000).toFixed(1)}s`)
+                } else if (ocr.note) {
+                  notes.push(`OCR: ${ocr.note}`)
+                }
+              }
+            } catch (error) {
+              notes.push(`OCR failed: ${error.message}`)
+            }
+          }
+        }
+
+        // Choose the evidence to return. Official subtitles are the best source
+        // when they exist; ASR is next (it is real speech); OCR last (it is a
+        // machine reading of pixels and can garble characters).
+        const pools = []
+        if (official.length) pools.push({ source: meta.subtitles?.source ?? 'subtitle', quality: 'official', cues: official })
+        if (asr?.cues?.length) pools.push({ source: `asr:whisper-${asr.model}`, quality: 'asr', cues: asr.cues })
+        if (ocr?.cues?.length) pools.push({ source: `ocr:${ocr.engine}`, quality: 'ocr', cues: dedupeOcrCues(ocr.cues) })
+        const chosen = pools[0] ?? null
+        const inRange = chosen
+          ? chosen.cues.filter((cue) => Number(cue.from) >= start - 0.2 && Number(cue.from) <= end + 0.2)
+          : []
+        const transcriptText = inRange.length ? renderTranscriptText(inRange, { maxChars }) : ''
+        if (!chosen) {
+          notes.push(
+            mode === 'auto' && official.length === 0
+              ? 'no text channel produced output: try mode="both", a different model, or video_frames for visual evidence'
+              : 'no text was recovered from this video',
+          )
+        }
+        const value = baseValue(meta, {
+          notes,
+          value: {
+            mode,
+            range: { start, end },
+            channels: pools.map((pool) => ({
+              source: pool.source,
+              quality: pool.quality,
+              count: pool.cues.length,
+            })),
+            asr: asr
+              ? { model: asr.model, language: asr.language, cues: asr.cues.length, rawCues: asr.rawCues, elapsedMs: asr.elapsedMs, jsonPath: asr.jsonPath }
+              : null,
+            ocr: ocr ? { engine: ocr.engine, cues: ocr.cues.length, frames: ocr.frames, elapsedMs: ocr.elapsedMs } : null,
+            chosen: chosen?.source ?? null,
+            quality: chosen?.quality ?? null,
+            cueCount: inRange.length,
+            transcriptText,
+            transcriptPath: asr?.jsonPath ?? null,
+            mediaFile,
+            progress: { runId: progress.runId, stages: progress.stages ?? [], elapsedMs: Date.now() - progress.startedAt },
+          },
+        })
+        finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
+        return value
+      } catch (error) {
+        finishRun(progress, { ok: false, error })
+        throw error
+      }
+    },
+  }
+}
+
 function cacheTool(ctx, cfg) {
   return {
     name: 'video_cache',
@@ -1497,7 +1911,7 @@ export function apply(ctx, config = {}) {
   try { llmRuntime = ctx.get('llm') ?? ctx.llm ?? null } catch {}
   const mountPanelRoutes = (hostCtx) => {
     try {
-      mountPanel({ ctx: hostCtx, cfg, version: '0.5.5', llm: llmRuntime })
+      mountPanel({ ctx: hostCtx, cfg, version: '0.6.0', llm: llmRuntime })
     } catch {}
   }
   try {
@@ -1510,6 +1924,7 @@ export function apply(ctx, config = {}) {
       ctx.tools.register(framesTool(ctx, cfg)),
       ctx.tools.register(readTool(ctx, cfg)),
       ctx.tools.register(digestTool(ctx, cfg)),
+      ctx.tools.register(transcriptTool(ctx, cfg)),
       ctx.tools.register(askTool(ctx, cfg)),
       ctx.tools.register(scenesTool(ctx, cfg)),
       ctx.tools.register(shotsTool(ctx, cfg)),

@@ -1,7 +1,10 @@
 // Quick smoke test for the M1.5/M2/M3 pure functions (no network, no ffmpeg).
 import { parseDanmakuXml } from '../lib/danmaku.js'
-import { buildSegments, renderDigestText } from '../lib/digest.js'
+import { buildSegments, digestNextAction, renderDigestText } from '../lib/digest.js'
 import { rankEvidence } from '../lib/ask.js'
+import { asrModelChoices, findAsrModel, mergeCues, parseWhisperJson, renderTranscriptText } from '../lib/asr.js'
+import { dedupeOcrCues, ocrSampleTimes, parseOcrReply, subtitleCropFilter } from '../lib/ocr.js'
+import { versionScore } from '../lib/ffmpeg.js'
 import { assertShotCdnUrl, pickShotIndices, spriteStripName, assertJpegStrip } from '../lib/shots.js'
 import { parseYtdlpJson, ytdlpCandidates } from '../lib/youtube.js'
 import { planSampleTimes } from '../lib/frames.js'
@@ -184,7 +187,7 @@ const fakeWebCtx = {
       : undefined,
 }
 const mounted = mountPanel({ ctx: fakeWebCtx, cfg: {}, version: 'test' })
-check('panel mounts all routes', mounted && mounted.paths.length === 3 && registeredRoutes.length === 3, JSON.stringify(registeredRoutes))
+check('panel mounts all routes', mounted && mounted.paths.length === 4 && registeredRoutes.length === 4, JSON.stringify(registeredRoutes))
 mounted.dispose()
 check('panel mount is a no-op without a web carrier', mountPanel({ ctx: { get: () => undefined }, cfg: {} }) === null)
 
@@ -324,6 +327,74 @@ try {
   biliCdnBlocked = true
 }
 check('Bilibili CDN validator exported', biliCdnOk && biliCdnBlocked)
+
+// 18. Text channels (0.6): digest honesty, danmaku weakness, ASR/OCR parsing.
+const emptyDigest = buildSegments({ cues: [], danmaku: [], startSec: 0, endSec: 600, segmentSeconds: 120, maxSegments: 10 })
+check('digest emits no empty segments', emptyDigest.segments.length === 0, JSON.stringify(emptyDigest))
+check('digest reports no evidence', emptyDigest.hasSubtitleEvidence === false && emptyDigest.hasDanmakuEvidence === false)
+const danmakuOnly = buildSegments({
+  cues: [],
+  danmaku: [{ time: 5, text: '这段讲得好' }, { time: 130, text: '又来了' }],
+  startSec: 0,
+  endSec: 600,
+  segmentSeconds: 120,
+  maxSegments: 10,
+})
+check('digest keeps danmaku-only segments', danmakuOnly.segments.length > 0 && danmakuOnly.hasSubtitleEvidence === false)
+check('digest labels danmaku as weak evidence', danmakuOnly.segments[0].lines[0].includes('弱证据'), danmakuOnly.segments[0].lines[0])
+check('digest marks danmaku-only evidence', danmakuOnly.segments[0].evidence === 'danmaku-only', danmakuOnly.segments[0].evidence)
+const remoteAction = digestNextAction({ sourceKind: 'bilibili', hasSubtitle: false, hasDanmaku: true, subtitleReason: 'no-subs', hasAudio: true, visionAvailable: true })
+check('digest next action offers ASR', /video_transcript/.test(remoteAction) && /ASR/.test(remoteAction), remoteAction)
+check('digest next action skips sidecar for URLs', !/sidecar/.test(remoteAction), remoteAction)
+const localAction = digestNextAction({ sourceKind: 'local', hasSubtitle: false, hasDanmaku: false, subtitleReason: 'no-subs', hasAudio: false, visionAvailable: false })
+check('digest next action for local file mentions sidecar', /sidecar/.test(localAction), localAction)
+
+// ASR: whisper JSON parsing + Chinese merge behaviour.
+const whisperCues = parseWhisperJson(JSON.stringify({
+  transcription: [
+    { offsets: { from: 0, to: 1500 }, text: ' 今天我们讲 ' },
+    { offsets: { from: 1600, to: 3200 }, text: '认知这个词' },
+    { offsets: { from: 3300, to: 4000 }, text: '[BLANK_AUDIO]' },
+    { offsets: { from: 4100, to: 5000 }, text: '。' },
+  ],
+}))
+check('whisper json keeps real lines', whisperCues.length === 2, JSON.stringify(whisperCues))
+check('whisper json converts ms offsets', Math.abs(whisperCues[0].from - 0) < 1e-9 && Math.abs(whisperCues[0].to - 1.5) < 1e-9, JSON.stringify(whisperCues[0]))
+const merged = mergeCues(whisperCues)
+check('asr merges adjacent Chinese without spaces', merged.length === 1 && merged[0].text === '今天我们讲认知这个词', JSON.stringify(merged))
+const latinMerged = mergeCues([
+  { from: 0, to: 1, text: 'hello' },
+  { from: 1.1, to: 2, text: 'world' },
+])
+check('asr keeps a space in Latin merges', latinMerged[0].text === 'hello world', JSON.stringify(latinMerged))
+check('asr model catalogue is complete', asrModelChoices().length >= 6 && asrModelChoices().every((m) => m.bytes > 0))
+check('asr model lookup rejects unknown ids', findAsrModel('nope') === null && findAsrModel('base')?.id === 'base')
+check('asr render adds timestamps', /^\[0:00\] /m.test(renderTranscriptText([{ from: 0, to: 2, text: 'hi' }])))
+
+// OCR: defensive JSON extraction + repeat collapsing.
+const ocrReply = 'Here you go:\n```json\n[{"t": 2, "text": "第一行"}, {"t": 4.5, "text": "第二行"}]\n```'
+const ocrCues = parseOcrReply(ocrReply)
+check('ocr parses fenced json', ocrCues.length === 2 && ocrCues[1].text === '第二行', JSON.stringify(ocrCues))
+check('ocr falls back to timestamped lines', parseOcrReply('0:12 硬字幕内容').length === 1)
+check('ocr ignores empty reply', parseOcrReply('').length === 0 && parseOcrReply('no text here at all').length === 0)
+const dedupedOcr = dedupeOcrCues([
+  { from: 0, to: 2, text: '同一句字幕' },
+  { from: 2, to: 4, text: '同一句字幕' },
+  { from: 4, to: 6, text: '另一句' },
+])
+check('ocr collapses repeated captions', dedupedOcr.length === 2 && dedupedOcr[0].to === 4, JSON.stringify(dedupedOcr))
+const longerOcr = dedupeOcrCues([
+  { from: 0, to: 2, text: '前半句' },
+  { from: 2, to: 4, text: '前半句后半句' },
+])
+check('ocr keeps the longer scrolling line', longerOcr.length === 1 && longerOcr[0].text === '前半句后半句', JSON.stringify(longerOcr))
+check('ocr sample times are capped', ocrSampleTimes(600, { fps: 1, maxFrames: 24 }).length === 24)
+check('ocr sample times handle unknown duration', ocrSampleTimes(0).length === 0)
+check('ocr crop filter targets the bottom band', /crop=iw:ih\*0\.24:0:ih\*0\.74/.test(subtitleCropFilter()))
+
+// ffmpeg version comparison: a 2018 git snapshot must lose to a real release.
+check('ffmpeg version score prefers releases', versionScore('ffmpeg version 8.1.2-full_build-www.gyan.dev') > versionScore('ffmpeg version N-92722-gf22fcd4483'))
+check('ffmpeg version score orders majors', versionScore('ffmpeg version 5.1.0') > versionScore('ffmpeg version 4.1.0'))
 
 console.log(`
 ${fail ? 'FAILED' : 'ALL OK'} ${pass}/${pass + fail}`)

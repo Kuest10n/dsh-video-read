@@ -12,7 +12,13 @@
 
 **能力边界**：当前模型声明图片输入时才能直接看图；纯文本模型可使用字幕摘要/检索，并可通过独立视觉模型生成画面描述。没有字幕不代表插件能理解所有画面内容，此时请明确让 Agent 抽帧。插件不会绕过 DRM 或抖音风控。
 
-> **版本 0.5.5（0.5.4 后的安全/正确性补丁）**：继续完善视频阅读插件。0.5.4 让设置页的「视觉描述模型」改为由 Host 实时读取本机已注册、明确声明图片输入的模型下拉，按 provider 分组，保存时写入 `captionProvider` + `captionModel` 成对配置；同时修复表单 `onChange` 闭包串键、caption/附件预算、时间轴覆盖度、缓存活跃产物过期判定、下载超时与重定向校验。0.5.5 补丁继续修复活跃帧目录清理、B 站/关键帧 CDN 逐跳校验、字幕重试与关键帧缓存污染。0.5.3（设置面板三个反馈的修复）：① 蓝色主按钮文字不可见 / 被裁成空块——改显式白字 + 单行 inline-flex 排版；② 点击外层 × 却像命中右下角按钮——面板按钮点击 `stopPropagation()` 隔离外层设置弹窗热区（本插件不渲染覆盖层）；③ 「保存失败：cross-origin or origin-less write refused」——GUI 内嵌客户端发不出 `Origin`，写保护改用「同源 Origin 或 Chromium `Sec-Fetch-Site: same-origin` 或插件客户端标记头」三选一放行，跨站与 curl 无信号请求仍然拒绝；另加未保存修改的 localStorage 草稿，关闭设置窗口后不再丢失。0.5.2（运行时可见性/磁盘预检）与更早记录见文末。
+> **版本 0.6.0（文本通道 + 诚实状态）**：这一版回答“视频没有字幕时怎么办”和“结构化字段为什么说谎”。
+> ① **B 站匿名 WBI 修复**：匿名 `/x/web-interface/nav` 返回 `code=-101` 但响应体仍带 `wbi_img`，旧代码在读取前就抛错，导致无 Cookie 时字幕/取流 100% 失败。现在仅对 nav 豁免 -101，并保留“WBI 签名失败 → 非签名 playurl”回退，实测匿名可解析 DASH 流。
+> ② **新增 `video_transcript`**：本地 **whisper.cpp ASR**（六档模型 tiny/base/small/medium/large-v3-turbo/large-v3，可在设置页按需下载）+ **硬字幕 OCR**（视觉模型为默认引擎，本机 tesseract 可选加速）。有官方字幕时直接复用，没有时才转写；同一视频二次调用复用 `transcript.json`（实测 136.5s → 0.0s）。
+> ③ **状态不再撒谎**：`subtitle` 改为 `{status:'ok'|'none'|'unavailable', reason, note, source}` 四态；`none` 表示“请求成功但确实没有字幕”，`unavailable` 一定带原因（`wbi-unavailable` / `needs-cookie` / `risk-control` / `fetch-failed`）。`note` 永不为 `null`。
+> ④ **probe 真探测**：`video_probe` 现在真的请求 playurl，返回 `streams.{via,hasVideo,hasAudio,width,height,videoCodec,audioTracks,videoTracks,formats}`，`recommended` 改为按“有无字幕 / 有无音频 / 模型是否支持图片”动态生成可执行建议。
+> ⑤ **其它**：`notes` 去重；弹幕标注为**弱证据**（`[danmaku·弱证据/audience]`，检索权重 1.0 → 0.35）；无文本时不再切 10 段空时间线；**优先使用系统 ffmpeg**（本机 8.1.2 优先于缓存的 4.1.0）；下载过的媒体可被 `probe`/`transcript` 复用；`video_ask` 支持中文单字检索。
+> 0.5.5（0.5.4 后的安全/正确性补丁）：继续完善视频阅读插件。0.5.4 让设置页的「视觉描述模型」改为由 Host 实时读取本机已注册、明确声明图片输入的模型下拉，按 provider 分组，保存时写入 `captionProvider` + `captionModel` 成对配置；同时修复表单 `onChange` 闭包串键、caption/附件预算、时间轴覆盖度、缓存活跃产物过期判定、下载超时与重定向校验。0.5.5 补丁继续修复活跃帧目录清理、B 站/关键帧 CDN 逐跳校验、字幕重试与关键帧缓存污染。0.5.3（设置面板三个反馈的修复）：① 蓝色主按钮文字不可见 / 被裁成空块——改显式白字 + 单行 inline-flex 排版；② 点击外层 × 却像命中右下角按钮——面板按钮点击 `stopPropagation()` 隔离外层设置弹窗热区（本插件不渲染覆盖层）；③ 「保存失败：cross-origin or origin-less write refused」——GUI 内嵌客户端发不出 `Origin`，写保护改用「同源 Origin 或 Chromium `Sec-Fetch-Site: same-origin` 或插件客户端标记头」三选一放行，跨站与 curl 无信号请求仍然拒绝；另加未保存修改的 localStorage 草稿，关闭设置窗口后不再丢失。0.5.2（运行时可见性/磁盘预检）与更早记录见文末。
 >
 > 抖音因 2026-10 起引入 `x-secsdk-web-signature` 风控、公开提取器失效，本插件**不实现绕过**，遇到抖音链接会返回明确的结构化错误；DRM 视频（Netflix / 迪士尼 / 爱奇艺 VIP / 腾讯 VIP 等）一律拒绝。
 
@@ -23,8 +29,9 @@
 | `video_probe` | 探明标题、时长、分辨率、音轨、字幕语言与条数、ffmpeg 状态、当前模型是否支持图片输入 | 否 | 否 |
 | `video_frames` | 按 `fps` / `times` / `scene` / `grid` 四种模式抽帧，逐帧附时间戳、最近字幕，可选弹幕与 caption；`grid` 把整段采样拼成一张联系表（1 张图代替 N 张） | 首次 | 需图片模态 |
 | `video_read` | 一次完成：取流 → 抽帧（默认 1fps、上限 8，硬上限 32）→ 逐帧字幕 → 时间轴字幕 → 证据集 | 首次 | 需图片模态 |
-| `video_digest` | **纯文本**长视频摘要：把字幕（和 B 站弹幕）按时间分段成可读文本，不下载媒体、不花图片 token | 否 | 否 |
-| `video_ask` | **纯文本**时间轴检索：用问题检索字幕 + 弹幕，返回最相关的时间戳台词，再用 `video_frames mode="times"` 看画面 | 否 | 否 |
+| `video_digest` | **纯文本**长视频摘要：把字幕（和 B 站弹幕）按时间分段成可读文本，不下载媒体、不花图片 token；没有字幕时会自动复用已生成的 ASR/OCR 文本 | 否 | 否 |
+| `video_ask` | **纯文本**时间轴检索：用问题检索字幕 + 弹幕（弹幕按弱证据降权），返回最相关的时间戳台词，再用 `video_frames mode="times"` 看画面 | 否 | 否 |
+| `video_transcript` | **纯文本**文本通道：没有字幕时用本地 whisper.cpp 做 ASR，或用视觉模型/本机 tesseract 对硬字幕做 OCR，产出带时间戳的台词；`mode="both"` 两路都跑并按质量择优 | 首次 | 否 |
 | `video_scenes` | 场景切换检测（`video_frames mode="scene"` 的专用入口），每个切换点返回一张图 | 首次 | 需图片模态 |
 | `video_shots` | B 站自带 videoshot 关键帧精灵图（10×10 瓦片）裁切，一页图片得到多个关键帧，适合长视频低成本取帧 | 否（只取精灵图） | 需图片模态 |
 | `video_storyboard` | 分镜表：场景切点（候选过多时均匀抽稀、覆盖全片）→ 每镜时间范围、最近字幕、可选 caption，并返回画面 | 首次 | 需图片模态 |
@@ -40,6 +47,11 @@ video_frames(source="...", mode="scene", max_frames=10)
 video_frames(source="...", mode="grid", fps=2, max_frames=16)   # 16 帧 → 一张 4×4 联系表
 video_digest(source="BV1xx411c7mD", segment_seconds=120, max_segments=12)
 video_ask(source="BV1xx411c7mD", question="草鞋出现在哪一段", limit=8)
+video_transcript(source="BV1xx411c7mD")                      # 自动：有官方字幕就用，没有就 ASR
+video_transcript(source="BV1xx411c7mD", mode="both")           # ASR + 硬字幕 OCR，按质量择优
+video_transcript(source="BV1xx411c7mD", mode="ocr", start=0, end=180)
+video_transcript(source="D:\\clips\\demo.mp4", model="base", language="zh")
+video_transcript(list_models=true)                             # 查看六档模型与安装状态
 video_shots(source="BV1xx411c7mD", max_shots=8, start=0, end=300)
 video_probe(source="https://media.w3.org/2010/05/sintel/trailer.mp4")   # 直链媒体：无 yt-dlp、无页面解析
 video_read(source="https://cdn.example.com/clip.mp4?token=...", fps=0.2, max_frames=4)
@@ -55,22 +67,36 @@ video_read(source="https://cdn.example.com/clip.mp4?token=...", fps=0.2, max_fra
 插件带一个 Host 级设置页（`设置 → Video Reader`，无需任何前端构建步骤）：
 
 - **最近一次读取**：显示 `video_probe`/`video_digest`/`video_ask`/`video_shots`/`video_read`/`video_frames` 等全部工具的真实阶段（解析 → 下载 → 探测 → 抽帧 → 描述 → 弹幕 → 完成）、字节进度、帧数、视频标题、源与错误详情；空闲 15 秒 / 运行 2 秒自适应轮询，后台标签页暂停，断线保留旧数据并标注。
-- **配置**：按「阅读预算 / 下载与辅助模型 / 产物与缓存」三组分区，字段级校验（非法值即时标红、保存聚焦第一个错误项），修改后新工具调用立即生效，并写入 `~/.dsh/cache/dsh-video-read/settings.json`。Cookie/yt-dlp 路径等敏感字段不在网页表单暴露。
+- **配置**：按「阅读预算 / 下载与辅助模型 / 文本通道（字幕 / ASR / OCR）/ 产物与缓存」四组分区，字段级校验（非法值即时标红、保存聚焦第一个错误项），修改后新工具调用立即生效，并写入 `~/.dsh/cache/dsh-video-read/settings.json`。Cookie/yt-dlp 路径等敏感字段不在网页表单暴露。
+- **ASR 模型管理**：面板顶部「本地语音转写模型」卡片列出六档模型的体积与安装状态，点「下载」走后台任务（进度与失败原因就地显示，刷新页面不丢），已安装最大档会标为自动首选。
 - **错误码**：所有失败路径返回结构化错误码（`E_FFMPEG_MISSING`、`E_RISK_CONTROL` 等），面板显示"码+人话"对照，完整对照见下方排查表。
 - **缓存**：分别显示工作区 `.video-read` 视频产物与全局 ffmpeg/yt-dlp 运行时；只清理超过保留期的工作区目录，先 dry-run 列出数量与字节，再显式确认，确认对话框关闭后焦点返回触发按钮。
-- 宿主路由：`GET /api/dsh-video-read/panel`（状态 JSON）、`POST /api/dsh-video-read/config`（`{"config":{...}}`，成功返回已保存项与持久化路径）。这两个路由由 `lib/panel.js` 在 Host Web carrier 上注册；纯 Electron 组合没有 Web carrier 时自动跳过。
+- 宿主路由：`GET /api/dsh-video-read/panel`（状态 JSON，含 `asr` 模型清单）、`POST /api/dsh-video-read/config`（`{"config":{...}}`，成功返回已保存项与持久化路径）、`GET|POST /api/dsh-video-read/asr`（`{"action":"download-model","model":"base"}` 触发后台下载，GET 轮询 `downloads`）。这些路由由 `lib/panel.js` 在 Host Web carrier 上注册；纯 Electron 组合没有 Web carrier 时自动跳过。
 - 客户端半是 `lib/client.js`（预构建模块装载器 bundle，注册 `settings.section`）；宿主半是 `lib/panel.js` + `lib/progress.js`。
 - **生效条件**：client 模块图在 Host 启动时组合，本版本首次加入 `dsh.client` 声明，因此需要**重启一次 Host 并刷新页面**后设置页才会出现；之后修改 `lib/client.js` 只需重启 Host 或走客户端 HMR。
 
 ### 文本证据链（C2，纯文本模型可用）
 
 - `video_digest`：把字幕按 `segment_seconds` 分段（自动放宽以不超过 `max_segments`），每段保留最多 40 条台词 + 8 条弹幕；返回 `digestText` 可直接阅读，适合 1–3 小时长视频先建立全局理解。每段标明 `已展示/总数`，不会把截薄后的文本说成完整字幕。
-- `video_ask`：本地关键词匹配与轻量排序（拉丁词/中文二元组 + 字幕权重 1.0 / 弹幕权重 0.7），不调用任何模型、不下载媒体；返回时间戳 + 文本 + 命中词，便于后续 `video_frames mode="times"` 定点看画面。
-- 两者都要求视频有字幕；B 站 AI 字幕未生成时返回 0 条并在 `subtitle.note` 说明。
+- `video_ask`：本地关键词匹配与轻量排序（拉丁词 / 中文整词 + 二元组 + 单字 + 字幕权重 1.0 / 弹幕权重 0.35），不调用任何模型、不下载媒体；返回时间戳 + 文本 + 命中词，便于后续 `video_frames mode="times"` 定点看画面。
+- **没有字幕不再等于没有文本**：官方字幕为空时，两者都会自动复用该视频已生成的 `transcript/transcript.json`（ASR）或 `transcript/ocr.json`（硬字幕 OCR），并在 `notes` 与 `textSource` 里写明来源。没有文本时 `video_digest` 返回 `segments: []` + `evidenceStatus: "no-text-evidence"`，不再输出 10 段空时间线，`nextAction` 直接给出下一步该做什么（URL 来源推 `video_transcript`，本地文件才提 sidecar 字幕）。
+- 字幕状态是四态的：`status: "ok" | "none" | "unavailable"`，其中 `none` 表示“API 请求成功且确实没有字幕”，`unavailable` 一定带 `reason`（`wbi-unavailable` / `needs-cookie` / `risk-control` / `fetch-failed` / `not-checked`）和可读 `note`。`note` 不会是 `null`。
+
+### 文本通道（ASR / OCR，0.6 新增）
+
+`video_transcript` 是“这个视频没有人写台词，但话已经说出来了”时的答案。
+
+- **ASR（本地 whisper.cpp）**：首次使用自动下载 `whisper-cli` 与模型（默认 `small`），之后完全离线。六档模型可选：`tiny` 78MB / `base` 148MB / `small` 488MB / `medium` 1.5GB / `large-v3-turbo` 1.6GB / `large-v3` 3.1GB；`model` 省略时自动挑“已下载的最大档”。中文实测：14 分钟口播视频用 `small` 约 136 秒，115 个原始片段合并为 18 行可读台词。模型与二进制缓存在 `~/.dsh/cache/dsh-video-read/whisper/`，可在设置页一键下载并查看安装状态（大模型走后台下载 + 轮询，不会卡住 HTTP 请求）。
+- **OCR（硬字幕）**：中国教学/搬运视频的常态是“字幕烧进画面”。`ocrEngine="vision"`（默认）把底部字幕条裁出来拼成一张联系表交给视觉模型按行转写；`ocrEngine="local"` 用本机 `tesseract`（`chi_sim+eng`），完全离线、不花图片 token；`auto` 有 tesseract 就用它，否则回退视觉模型。
+- **默认自动**：`mode="auto"` 时先看官方字幕，有就直接用；没有且有音频走 ASR；无音轨才考虑 OCR。`mode="both"` 会两路都跑并按 官方字幕 > ASR > OCR 择优（OCR 读的是像素，质量最不稳定，排最后）。
+- **结果落盘**：`<artifacts>/audio/asr.wav`、`<artifacts>/transcript/transcript.json`、`<artifacts>/transcript/ocr.json`；媒体文件比 transcript 新时自动作废重跑，同一视频二次调用直接复用（实测 136.5s → 0.0s）。
+- 返回里的 `progress.{runId,stages,elapsedMs}` 让长任务有中间状态，`quality` 说明为什么选了这个通道。
 
 ### 弹幕（B 站）
 
 `video_read` / `video_frames` 传 `include_danmaku=true` 时额外返回前 200 条弹幕（时间 + 文本），与字幕时间轴互补；数据来自公开的 `comment.bilibili.com/<cid>.xml`，失败只记 `notes`，不影响抽帧。
+
+**弹幕是观众反应，不是台词**：`video_digest` 的弹幕行统一带 `[danmaku·弱证据/audience]` 前缀，只有弹幕没有字幕的段会标 `evidence: "danmaku-only"` 并在文本里显式警告；`video_ask` 里弹幕权重 0.35（字幕 1.0），同分时字幕优先，命中项带 `weak: true`。
 
 ### B 站关键帧截图（videoshot）
 
@@ -396,9 +422,29 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 | dsh-token-steward | token 预算 | 兼容：默认 20 图上限 + grid 联系表是主要省 token 手段；未改动全局预算 |
 | dsh-media-desk | 媒体页面 / 路由 | 无：对方使用 `/media-desk` 前缀，本插件使用 `/api/dsh-video-read/...` 精确路由，无路径重叠 |
 | genui / wallpaper-engine / pet / usage / guizang-design | 客户端 UI 槽位 | 无：本插件只占 `settings.section` 一个 id |
-| 其它工具插件 | 工具名 | 无：全 profile 内 `video_probe / video_read / video_frames / video_digest / video_ask / video_scenes / video_shots / video_storyboard / video_cache` 均未被占用 |
+| 其它工具插件 | 工具名 | 无：全 profile 内 `video_probe / video_read / video_frames / video_digest / video_ask / video_transcript / video_scenes / video_shots / video_storyboard / video_cache` 均未被占用 |
 
 > 说明：冲突检查基于「工具名、HTTP 路由、客户端槽位 id/order」三类共享资源穷举；功能层面没有替代关系（media-desk 是媒体工作台，本插件是给 Agent 读视频的工具集）。
+
+### 2026-12-03 0.6.0 增量（文本通道 + 诚实状态）
+
+**1）B 站匿名 WBI -101 阻断（用户报告的头号问题）**：旧 `lib/bilibili.js` 在 `apiJson` 里对 `json.code !== 0` 无条件抛错，而匿名 `/x/web-interface/nav` 恰好返回 `code: -101` 却仍在响应体里带 `data.wbi_img`——于是 `wbiKeys()` 永远拿不到 key，无 Cookie 时 playurl、字幕、下载**全部**不可用。现在 `apiJson` 新增 `allowAnonymousNav` 参数，仅在「匿名 + code=-101 + 真带 wbi_img.img_url 与 sub_url」三者同时成立时放行；其余非 0 仍按 `E_NEEDS_COOKIE` / `E_RISK_CONTROL` / `E_BILIBILI_API` 抛错。另加 `fetchPlayurl()`：先试 WBI 签名，失败回退非签名 `/x/player/playurl?...&fnval=4048&fnver=0&fourk=1`，两条路都失败才报错，并把每次尝试写进 `notes`。实测匿名解析 `BV1vc1vBBECm` 得到 `via: "wbi"`、852×480、3 条音轨 / 6 条视频轨。
+
+**2）`subtitle` 四态不再撒谎**：`fetchSubtitles` 返回 `{status, reason, note, source}`。`ok` = 有字幕；`none` = 请求成功但列表为空（`reason: "no-subs"`）；`unavailable` = 请求没成功，必须带 `reason`（`wbi-unavailable` / `needs-cookie` / `risk-control` / `fetch-failed`）与可读 `note`。`note` 不再出现 `null`——旧版 `note: null` 让模型误以为“确实没有字幕”，实际是请求根本没发出去。
+
+**3）`video_probe` 真探测**：`resolveBilibili` 新增 `probeStreams` 选项，probe 时真的请求 playurl 并回填 `streams.{via,hasVideo,hasAudio,width,height,videoCodec,audioTracks,videoTracks,formats,acceptQuality}`，同时修正 `hasAudio/hasVideo`（旧版全是 `null`）。`recommended` 从常量模板改为 `buildRecommendation()`：无字幕 + 有音轨 → 推 `video_transcript`；无音轨 + 有画面 → 推 OCR/视觉；模型不支持图片 → 提示走 caption 桥；ffmpeg 不可用 → 先装 ffmpeg。
+
+**4）`video_transcript`（ASR + 硬字幕 OCR）**：新增 `lib/asr.js`（whisper.cpp，六档模型，精确字节校验，中文合并策略：1.2s 间隔 / 60 字 / 12 秒上限）、`lib/ocr.js`（底部 24% 字幕条裁切 → 4 列联系表 → 视觉模型按行转写，或本机 tesseract）、`lib/vision.js`（把 caption 的 route 解析与 `llm.stream` 抽成共用模块）。`mode="auto"` 先看官方字幕，没有再 ASR，无音轨才 OCR；证据优先级 官方字幕 > ASR > OCR。产物写 `audio/asr.wav`、`transcript/transcript.json`、`transcript/ocr.json`，媒体比 transcript 新时自动作废。实测 14 分钟视频 `small` 模型 136.5s 出 18 行，二次调用 0.0s。
+
+**5）digest / ask 的诚实化与去重**：`buildSegments` 在字幕与弹幕都为空时返回 `segments: []`（旧版按 `ceil(span/segment)` 切出 10 段空时间线）；`renderDigestText` 0 段时明确说明没有可分段文本；`digestNextAction()` 按 `sourceKind` 与 `subtitleReason` 给出可执行下一步（URL 来源不再建议“放一个 sidecar 字幕文件”，那条建议对远程视频无法执行）。`baseValue` 的 `notes` 改用 `dedupeNotes()`，同一条 note 不再打印两遍。
+
+**6）弹幕降级为弱证据**：digest 的弹幕行加 `[danmaku·弱证据/audience]` 前缀，只有弹幕的段标 `evidence: "danmaku-only"` 并在文本里警告；ask 的弹幕权重 0.7 → 0.35，同分字幕优先，命中项带 `weak: true`。弹幕是观众反应，不该与台词同权。
+
+**7）系统 ffmpeg 优先 + 媒体复用 + 中文单字检索**：`resolveFfmpegUncached` 新增 `findSystemFfmpeg()`（WinGet Links / Program Files / Chocolatey / scoop / PATH）与 `versionScore()`（git 快照 `N-92722` 输给任何真版本），系统版本 ≥ 缓存版本时用系统（实测 8.1.2 取代 2018 年的 4.1.0），可用 `preferSystemFfmpeg=false` 关闭。`source.json` 的 `bytes` 不再写 `null`（那会让下次缓存校验 `expected=0` 失败并重下），probe 命中缓存时返回 `cached: true` 与真实 `mediaFile`。`questionTokens` 补上 CJK 单字（权重 0.4），"鞋怎么样" 现在能命中 "草鞋"。
+
+**8）面板**：新增 `/api/dsh-video-read/asr` 路由与「本地语音转写模型」卡片，六档模型可后台下载并轮询状态（3GB 的 large-v3 不会阻塞 HTTP 请求）；配置分区从三组变四组，新增文本通道组（ASR 开关/模型/语言/线程/翻译、OCR 开关/引擎/帧率/帧数/语言）。
+
+**9）验证**：`node --check` 全部通过；`m15-test.mjs` **92/92**（新增 25 条：0 段 digest、danmaku 弱证据、nextAction 分流、whisper JSON/毫秒/中文合并/拉丁空格、模型目录、OCR 围栏 JSON/时间戳回退/去重/采样上限/crop filter、versionScore 排序）、`client-test.mjs` **29/29**、`panel-test.mjs` **33/33**（路由数 3 → 4）、`self-test.mjs` **36/36**。真实链路：匿名 B 站 probe 成功、14 分钟视频 ASR 成功、缓存复用成功、系统 ffmpeg 优先成功。
 
 ### 2026-11-14 0.5.5 增量（残留安全/正确性补丁）
 

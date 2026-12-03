@@ -54,7 +54,7 @@ const context = {
 }
 const cfg = { cacheDir: join(testCacheDir, 'dsh-video-read'), cacheTtlDays: 14, quality: 3 }
 const mounted = mountPanel({ ctx: context, cfg, version: '0.5.0' })
-ok('panel mounts three namespaced exact routes', mounted.paths.length === 3 && routes.has('/api/dsh-video-read/cache'))
+ok('panel mounts four namespaced exact routes', mounted.paths.length === 4 && routes.has('/api/dsh-video-read/cache') && routes.has('/api/dsh-video-read/asr'))
 
 function request(path, { method = 'GET', origin = 'http://127.0.0.1:60299', contentType = 'application/json', body = null, host = '127.0.0.1:60299', fetchSite = null, clientHeader = false } = {}) {
   let finished = false
