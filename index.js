@@ -1308,6 +1308,10 @@ function digestTool(ctx, cfg) {
           totalCues: built.totalCues,
           totalDanmaku: built.totalDanmaku,
           coveredUntilSec: built.coveredUntilSec,
+          // The header used to call every cue a "subtitle", even when the text
+          // came from ASR or OCR — the exact kind of field that lies about its
+          // provenance. Pass the real source through.
+          textSource,
           evidenceNote: value.nextAction,
           notes: value.notes,
         })

@@ -48,6 +48,39 @@ check('digest covered', built.segments.at(-1).end >= 599, `last=${built.segments
 const text = renderDigestText({ source: { title: 'T', kind: 'local', durationLabel: '10:00' }, segments: built.segments, segmentSeconds: built.segmentSeconds, totalCues: built.totalCues, totalDanmaku: 0, notes: [] })
 check('digest text', text.includes('草鞋') && /0[01]:/.test(text), text.slice(0, 80))
 
+// Provenance must survive into the rendered header: a caller that reads
+// "subtitle cue(s)" for ASR lines will quote a machine transcript as captions.
+const asrText = renderDigestText({
+  source: { title: 'T', kind: 'local', durationLabel: '10:00' },
+  segments: built.segments,
+  segmentSeconds: built.segmentSeconds,
+  totalCues: built.totalCues,
+  totalDanmaku: 0,
+  textSource: 'asr:whisper-small',
+  notes: [],
+})
+check('digest text names ASR provenance', /ASR text from whisper-small/.test(asrText) && !/subtitle cue/.test(asrText), asrText.split('\n')[2])
+const ocrText = renderDigestText({
+  source: { title: 'T', kind: 'local', durationLabel: '10:00' },
+  segments: built.segments,
+  segmentSeconds: built.segmentSeconds,
+  totalCues: built.totalCues,
+  totalDanmaku: 0,
+  textSource: 'ocr:vision',
+  notes: [],
+})
+check('digest text names OCR provenance', /OCR text from vision/.test(ocrText), ocrText.split('\n')[2])
+const sidecarText = renderDigestText({
+  source: { title: 'T', kind: 'local', durationLabel: '10:00' },
+  segments: built.segments,
+  segmentSeconds: built.segmentSeconds,
+  totalCues: built.totalCues,
+  totalDanmaku: 0,
+  textSource: 'sidecar-file',
+  notes: [],
+})
+check('digest text names subtitle provenance', /subtitle text from sidecar-file/.test(sidecarText), sidecarText.split('\n')[2])
+
 // 3. retrieval ranking
 const hit = cues.map((cue, i) => ({ ...cue, from: i * 10, text: i === 42 ? '这双破旧的草鞋' : `无关台词 ${i}` }))
 const ranked = rankEvidence({ question: '破旧草鞋', cues: hit, danmaku: [], limit: 5 })
