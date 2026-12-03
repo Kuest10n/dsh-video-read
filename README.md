@@ -436,7 +436,7 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 
 **4）`video_transcript`（ASR + 硬字幕 OCR）**：新增 `lib/asr.js`（whisper.cpp，六档模型，精确字节校验，中文合并策略：1.2s 间隔 / 60 字 / 12 秒上限）、`lib/ocr.js`（底部 24% 字幕条裁切 → 4 列联系表 → 视觉模型按行转写，或本机 tesseract）、`lib/vision.js`（把 caption 的 route 解析与 `llm.stream` 抽成共用模块）。`mode="auto"` 先看官方字幕，没有再 ASR，无音轨才 OCR；证据优先级 官方字幕 > ASR > OCR。**显式 `mode="asr"` / `mode="ocr"` 会强制该通道排到最前**——否则用户明确要 OCR 时却拿回早就存在的 sidecar 字幕，等于没做这件事。产物写 `audio/asr.wav`、`transcript/transcript.json`、`transcript/ocr.json`，媒体比 transcript 新时自动作废。实测 14 分钟视频 `small` 模型 136.5s 出 18 行，二次调用 0.0s。
 
-**5）digest / ask 的诚实化与去重**：`buildSegments` 在字幕与弹幕都为空时返回 `segments: []`（旧版按 `ceil(span/segment)` 切出 10 段空时间线）；`renderDigestText` 0 段时明确说明没有可分段文本；`digestNextAction()` 按 `sourceKind` 与 `subtitleReason` 给出可执行下一步（URL 来源不再建议“放一个 sidecar 字幕文件”，那条建议对远程视频无法执行）。`baseValue` 的 `notes` 改用 `dedupeNotes()`，同一条 note 不再打印两遍。
+**5）digest / ask 的诚实化与去重**：`buildSegments` 在字幕与弹幕都为空时返回 `segments: []`（旧版按 `ceil(span/segment)` 切出 10 段空时间线）；`renderDigestText` 0 段时明确说明没有可分段文本；digest 头部按 `textSource` 如实写成 `18 line(s) of ASR text from whisper-small` / `OCR text from vision` / `subtitle text from sidecar-file`，不再把 ASR 文本统称 "subtitle cue"；`digestNextAction()` 按 `sourceKind` 与 `subtitleReason` 给出可执行下一步（URL 来源不再建议“放一个 sidecar 字幕文件”，那条建议对远程视频无法执行）。`baseValue` 的 `notes` 改用 `dedupeNotes()`，同一条 note 不再打印两遍。`startRun` 现在返回 `startedAt`/`stages`，`updateRun` 追加阶段，长任务（ASR/下载）的返回值里 `progress.stages` 与 `progress.elapsedMs` 是真实数据而不是空数组与 NaN。
 
 **6）弹幕降级为弱证据**：digest 的弹幕行加 `[danmaku·弱证据/audience]` 前缀，只有弹幕的段标 `evidence: "danmaku-only"` 并在文本里警告；ask 的弹幕权重 0.7 → 0.35，同分字幕优先，命中项带 `weak: true`。弹幕是观众反应，不该与台词同权。
 
@@ -444,7 +444,7 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 
 **8）面板**：新增 `/api/dsh-video-read/asr` 路由与「本地语音转写模型」卡片，六档模型可后台下载并轮询状态（3GB 的 large-v3 不会阻塞 HTTP 请求）；配置分区从三组变四组，新增文本通道组（ASR 开关/模型/语言/线程/翻译、OCR 开关/引擎/帧率/帧数/语言）。
 
-**9）验证**：`node --check` 全部通过；`m15-test.mjs` **92/92**（新增 25 条：0 段 digest、danmaku 弱证据、nextAction 分流、whisper JSON/毫秒/中文合并/拉丁空格、模型目录、OCR 围栏 JSON/时间戳回退/去重/采样上限/crop filter、versionScore 排序）、`client-test.mjs` **29/29**、`panel-test.mjs` **43/43**（路由数 3 → 4，新增 ASR 路由的越权/未知动作/未知档位拒绝）、`self-test.mjs` **46/46**（含 OCR 通道端到端：裁字幕条 → 联系表 → JSON 解析 → 去重），`node scripts/self-test.mjs --bilibili` **52/52**。真实链路：匿名 B 站 probe 成功、14 分钟视频 ASR 成功（small 136s / 115 段 → 18 行）、缓存复用成功、系统 ffmpeg 优先成功、面板 ASR 下载进度实时可见。
+**9）验证**：`node --check` 全部通过；`m15-test.mjs` **95/95**（新增 28 条：0 段 digest、danmaku 弱证据、nextAction 分流、digest 头部如实标注 ASR/OCR/sidecar 来源、whisper JSON/毫秒/中文合并/拉丁空格、模型目录、OCR 围栏 JSON/时间戳回退/去重/采样上限/crop filter、versionScore 排序）、`client-test.mjs` **29/29**、`panel-test.mjs` **43/43**（路由数 3 → 4，新增 ASR 路由的越权/未知动作/未知档位拒绝）、`self-test.mjs` **46/46**（含 OCR 通道端到端：裁字幕条 → 联系表 → JSON 解析 → 去重），`node scripts/self-test.mjs --bilibili` **52/52**。真实链路：匿名 B 站 probe 成功、14 分钟视频 ASR 成功（small 136s / 115 段 → 18 行）、缓存复用成功、系统 ffmpeg 优先成功、面板 ASR 下载进度实时可见。
 
 ### 2026-11-14 0.5.5 增量（残留安全/正确性补丁）
 
