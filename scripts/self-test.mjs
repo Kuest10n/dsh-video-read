@@ -32,7 +32,7 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`)
 }
 
-function fakeCtx({ modalities = ['text', 'image'], saved = [] } = {}) {
+function fakeCtx({ modalities = ['text', 'image'], saved = [], visionText = null } = {}) {
   const tools = new Map()
   const ctx = {
     effect(fn) {
@@ -64,7 +64,16 @@ function fakeCtx({ modalities = ['text', 'image'], saved = [] } = {}) {
     },
     get(service) {
       if (service === 'llm') {
-        return { resolveModelInfo: async () => ({ inputModalities: modalities }) }
+        const llm = { resolveModelInfo: async () => ({ inputModalities: modalities }) }
+        if (visionText !== null) {
+          // A scripted vision model: one OCR reply per contact sheet, so the
+          // OCR channel can be exercised without a real provider.
+          llm.stream = async function * () {
+            yield { type: 'text-delta', text: visionText }
+            yield { type: 'finish', finishReason: 'stop' }
+          }
+        }
+        return llm
       }
       return undefined
     },
@@ -311,6 +320,25 @@ async function main() {
     modelList.textChannel?.asrAvailable === true && typeof modelList.textChannel?.ocrAvailable === 'boolean',
     JSON.stringify(modelList.textChannel),
   )
+
+  // --- video_transcript: OCR channel against a scripted vision model ------
+  // The reply below is exactly what the OCR prompt asks for, so this exercises
+  // the real crop -> contact sheet -> parse -> dedupe path without a provider.
+  const ocrCtx = fakeCtx({
+    modalities: ['text', 'image'],
+    visionText: '[{"t": 1.0, "text": "第一行硬字幕"}, {"t": 3.5, "text": "第二行硬字幕"}]',
+  })
+  apply(ocrCtx.ctx, { cookieFile: '', ocrEngine: 'vision' })
+  const ocrTranscript = await ocrCtx.tools.get('video_transcript')
+    .execute({ source: file, mode: 'ocr', force: true }, fakeExec(IMAGE_ROUTE))
+  check('transcript ocr: engine reported', ocrTranscript.ocr?.engine === 'vision', JSON.stringify(ocrTranscript.ocr))
+  check('transcript ocr: lines recovered', ocrTranscript.ocr?.cues === 2, String(ocrTranscript.ocr?.cues))
+  check(
+    'transcript ocr: text is timestamped and searchable',
+    /\[0:0[13]\] 第[一二]行硬字幕/.test(ocrTranscript.transcriptText ?? ''),
+    JSON.stringify(ocrTranscript.transcriptText),
+  )
+  check('transcript ocr: contact sheet was attached', ocrCtx.saved.includes('ocr-sheet.jpg'), JSON.stringify(ocrCtx.saved))
 
   // --- local read with images -------------------------------------------
   const readDef = imageCtx.tools.get('video_read')

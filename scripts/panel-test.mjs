@@ -11,6 +11,7 @@ import {
   mountPanel,
   panelSnapshot,
   sanitizeConfigPatch,
+  startAsrDownload,
 } from '../lib/panel.js'
 
 const checks = []
@@ -123,6 +124,31 @@ try {
   ok('caption model catalog memoizes and filters text-only models', catalog.count === 1 && catalog.items.every((item) => item.supportsImage))
   const snapshot = await panelSnapshot({ cfg, version: '0.5.5', ctx: { llm } })
   ok('snapshot reports its version and no-cache workspace', snapshot.version === '0.5.5' && snapshot.workspaceCache.totalBytes === 0, JSON.stringify(snapshot.workspaceCache))
+
+  const asrState = await request('/api/dsh-video-read/asr')
+  ok('asr route lists every model tier with its size',
+    asrState.status === 200 &&
+    asrState.body.engine === 'whisper.cpp' &&
+    asrState.body.choices.length === 6 &&
+    asrState.body.models.every((model) => model.present === false && model.bytes === 0),
+    JSON.stringify(asrState.body.models))
+  ok('asr route reports nothing installed and no jobs in a fresh cache',
+    asrState.body.active.length === 0 && asrState.body.downloads.length === 0)
+  const asrCrossOrigin = await request('/api/dsh-video-read/asr', { method: 'POST', origin: 'https://evil.example', body: '{"action":"download-model","model":"tiny"}' })
+  ok('cross-origin asr download is refused before any transfer starts', asrCrossOrigin.status === 403)
+  const asrBadAction = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"delete-everything","model":"tiny"}' })
+  ok('asr route rejects unknown actions', asrBadAction.status === 400)
+  const asrBadModel = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"download-model","model":"gigantic"}' })
+  ok('asr route rejects an unknown model tier', asrBadModel.status === 400 && /unknown ASR model/.test(asrBadModel.body.error), JSON.stringify(asrBadModel.body))
+  ok('asr download refuses an unknown tier before touching the network',
+    (() => {
+      try {
+        startAsrDownload(cfg, 'no-such-tier')
+        return false
+      } catch (error) {
+        return /unknown ASR model/.test(String(error?.message ?? error))
+      }
+    })())
 } finally {
   process.chdir(oldCwd)
   await rm(temporaryWorkspace, { recursive: true, force: true })

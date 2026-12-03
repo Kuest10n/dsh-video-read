@@ -1808,14 +1808,17 @@ function transcriptTool(ctx, cfg) {
           }
         }
 
-        // Choose the evidence to return. Official subtitles are the best source
-        // when they exist; ASR is next (it is real speech); OCR last (it is a
-        // machine reading of pixels and can garble characters).
+        // Choose the evidence to return. An explicit mode is a channel request,
+        // so it wins: asking for mode="ocr" must never hand back a sidecar the
+        // caller already knew about. In auto mode official subtitles are best,
+        // ASR next (it is real speech), OCR last (a machine reading of pixels).
         const pools = []
         if (official.length) pools.push({ source: meta.subtitles?.source ?? 'subtitle', quality: 'official', cues: official })
         if (asr?.cues?.length) pools.push({ source: `asr:whisper-${asr.model}`, quality: 'asr', cues: asr.cues })
         if (ocr?.cues?.length) pools.push({ source: `ocr:${ocr.engine}`, quality: 'ocr', cues: dedupeOcrCues(ocr.cues) })
-        const chosen = pools[0] ?? null
+        const forced = mode === 'ocr' ? 'ocr' : mode === 'asr' ? 'asr' : null
+        const ordered = forced ? [...pools].sort((a, b) => Number(b.quality === forced) - Number(a.quality === forced)) : pools
+        const chosen = ordered[0] ?? null
         const inRange = chosen
           ? chosen.cues.filter((cue) => Number(cue.from) >= start - 0.2 && Number(cue.from) <= end + 0.2)
           : []
