@@ -12,6 +12,13 @@
 
 **能力边界**：当前模型声明图片输入时才能直接看图；纯文本模型可使用字幕摘要/检索，并可通过独立视觉模型生成画面描述。没有字幕不代表插件能理解所有画面内容，此时请明确让 Agent 抽帧。插件不会绕过 DRM 或抖音风控。
 
+> **版本 0.8.0（UX 下拉化 + 共享 SenseVoice + 磁盘/轮询优化）**：这一版回答“选项太多记不住、模型重复下载占磁盘、面板轮询浪费”三个问题。
+> ① **ASR 引擎复用 dsh-voice-mode 的 SenseVoice**：新增 `lib/sensevoice.js`（sherpa-onnx-node 离线推理，直接读取 `%LOCALAPPDATA%\\dsh-voice-mode\\models\\csukuangfj\\` 的 SenseVoice 模型，**零额外磁盘、自带标点与逆文本正则**，长音频按能量门控切 ≤28s 分片）。`asrEngine` 支持 `auto`（默认：优先 SenseVoice，模型或 sherpa 缺失时自动回退 whisper.cpp）/ `sensevoice` / `whisper`；`asrTranslate=true` 或请求不支持的语言时自动走 whisper。转录缓存 `transcript.json` 记录 `engineId`，同一视频换引擎才会重跑，自动模式始终复用已有缓存。
+> ② **设置页全面下拉化**：`asrEngine`、`asrModel`、`asrLanguage`（含粤语 yue）、`ocrEngine`、`bilibiliQuality` 全部从自由文本改为带说明的下拉框；`asrModel` 下拉实时显示每档“已安装 / 未安装+体积，首次使用时下载”，默认项为“自动检测（优先已安装的最大档位，推荐）”；`ocrEngine` 默认 `auto`（本机 tesseract 优先，缺失回退视觉模型）。任何非法值不再可能手填。
+> ③ **模型与运行时管理**：设置页「语音识别模型」卡片列出六档 whisper 模型 + 共享 SenseVoice 状态徽章（可用/未检测到 + 占用字节），每个已安装模型有「删除」按钮（二次确认，只删该模型文件并回报释放字节，绝不动共享 SenseVoice）；「清理运行时缓存」一次清掉 whisper 二进制、Silero VAD、残留安装包（`ffmpeg-*.tgz/zip`、`ffprobe-*.tgz`）、`downloads/`、`tmp/` 与未被 `ffmpeg-bin.json` 引用的 `npm-ffmpeg-*`/`npm-ffprobe-*` 目录，并返回释放字节与清单；已安装的 ffmpeg/ffprobe 运行时、whisper 模型、设置文件不受影响。
+> ④ **省 token / 省流量 / 省电**：面板快照瘦身（缓存目录/文件各只列前 5 大项 + 计数与总量）；空闲轮询从 15s 放宽到 30s，且响应 JSON 未变化时不触发 React 重渲染；B 站清晰度默认 720p（`bilibiliQuality=64`）不变但可下拉选择 360p 最省流量；共享 SenseVoice 省掉 ~488MB 的 whisper small 下载。
+> ⑤ **接口**：`POST /api/dsh-video-read/asr` 新增 `{"action":"remove-model","model":"base"}` 与 `{"action":"cleanup"}`；`GET /api/dsh-video-read/asr` 返回 `engines`、`engineId`、`shared.sensevoice{available,note,modelBytes}`；`video_transcript(list_models=true)` 同样返回 `engines` 与 `asrEngine`。`video_transcript` 工具新增 `engine` 参数。
+>
 > **版本 0.7.0（剪辑 + 导出 + VAD）**：这一版回答“想要一个可保存的片段/字幕文件，不想只拿时间戳”。
 > ① **新增 `video_clip`**：从已可解析的视频按 `start`/`end`（秒）切出片段存到产物目录 `clips/`；默认 stream-copy（快、无损但可能非精确帧对齐），失败自动重试 libx264+AAC 重编码；默认上限 600 秒（`clipMaxSeconds` 5~7200 可调），防止误把整片当片段。
 > ② **字幕导出**：`video_transcript` 现在同时把选定字幕池的完整台词写成 `transcript/transcript.srt` + `transcript.vtt` 侧车文件，可直接喂给播放器或其他工具；返回体带 `sidecars.{srt,vtt,cues}`。
@@ -73,12 +80,12 @@ video_read(source="https://cdn.example.com/clip.mp4?token=...", fps=0.2, max_fra
 
 插件带一个 Host 级设置页（`设置 → Video Reader`，无需任何前端构建步骤）：
 
-- **最近一次读取**：显示 `video_probe`/`video_digest`/`video_ask`/`video_shots`/`video_read`/`video_frames` 等全部工具的真实阶段（解析 → 下载 → 探测 → 抽帧 → 描述 → 弹幕 → 完成）、字节进度、帧数、视频标题、源与错误详情；空闲 15 秒 / 运行 2 秒自适应轮询，后台标签页暂停，断线保留旧数据并标注。
-- **配置**：按「阅读预算 / 下载与辅助模型 / 文本通道（字幕 / ASR / OCR）/ 产物与缓存」四组分区，字段级校验（非法值即时标红、保存聚焦第一个错误项），修改后新工具调用立即生效，并写入 `~/.dsh/cache/dsh-video-read/settings.json`。Cookie/yt-dlp 路径等敏感字段不在网页表单暴露。
-- **ASR 模型管理**：面板顶部「本地语音转写模型」卡片列出六档模型的体积与安装状态，点「下载」走后台任务（进度与失败原因就地显示，刷新页面不丢），已安装最大档会标为自动首选。
+- **最近一次读取**：显示 `video_probe`/`video_digest`/`video_ask`/`video_shots`/`video_read`/`video_frames` 等全部工具的真实阶段（解析 → 下载 → 探测 → 抽帧 → 描述 → 弹幕 → 完成）、字节进度、帧数、视频标题、源与错误详情；空闲 30 秒 / 运行 2 秒自适应轮询（0.8.0 起空闲轮询放宽、响应未变化不重渲染），后台标签页暂停，断线保留旧数据并标注。
+- **配置**：按「阅读预算 / 下载与辅助模型 / 文本通道（字幕 / ASR / OCR）/ 产物与缓存」四组分区，字段级校验（非法值即时标红、保存聚焦第一个错误项），修改后新工具调用立即生效，并写入 `~/.dsh/cache/dsh-video-read/settings.json`。Cookie/yt-dlp 路径等敏感字段不在网页表单暴露。0.8.0 起 `asrEngine`、`asrModel`、`asrLanguage`、`ocrEngine`、`bilibiliQuality` 均为下拉选择，不再需要手输。
+- **ASR 模型管理**：面板顶部「语音识别模型」卡片列出六档 whisper 模型的体积与安装状态，点「下载」走后台任务（进度与失败原因就地显示，刷新页面不丢），已安装最大档会标为自动首选；已安装的行有「删除」按钮（二次确认，只删该模型并回报释放字节）；卡片同时显示共享 SenseVoice 是否可用及其占用，并提供「清理运行时缓存」清理 whisper 二进制/VAD/残留安装包（不动已安装 ffmpeg、whisper 模型与共享模型）。
 - **错误码**：所有失败路径返回结构化错误码（`E_FFMPEG_MISSING`、`E_RISK_CONTROL` 等），面板显示"码+人话"对照，完整对照见下方排查表。
-- **缓存**：分别显示工作区 `.video-read` 视频产物与全局 ffmpeg/yt-dlp 运行时；只清理超过保留期的工作区目录，先 dry-run 列出数量与字节，再显式确认，确认对话框关闭后焦点返回触发按钮。
-- 宿主路由：`GET /api/dsh-video-read/panel`（状态 JSON，含 `asr` 模型清单）、`POST /api/dsh-video-read/config`（`{"config":{...}}`，成功返回已保存项与持久化路径）、`GET|POST /api/dsh-video-read/asr`（`{"action":"download-model","model":"base"}` 触发后台下载，GET 轮询 `downloads`）。这些路由由 `lib/panel.js` 在 Host Web carrier 上注册；纯 Electron 组合没有 Web carrier 时自动跳过。
+- **缓存**：分别显示工作区 `.video-read` 视频产物与全局 ffmpeg/yt-dlp 运行时；只清理超过保留期的工作区目录，先 dry-run 列出数量与字节，再显式确认，确认对话框关闭后焦点返回触发按钮。全局缓存快照只列前 5 大项，避免响应体膨胀。
+- 宿主路由：`GET /api/dsh-video-read/panel`（状态 JSON，含 `asr` 模型清单）、`POST /api/dsh-video-read/config`（`{"config":{...}}`，成功返回已保存项与持久化路径）、`GET|POST /api/dsh-video-read/asr`（`{"action":"download-model","model":"base"}` 触发后台下载，`{"action":"remove-model","model":"base"}` 删除已装模型，`{"action":"cleanup"}` 清理运行时缓存，GET 轮询 `downloads` 与 `engines`/`shared`）。这些路由由 `lib/panel.js` 在 Host Web carrier 上注册；纯 Electron 组合没有 Web carrier 时自动跳过。
 - 客户端半是 `lib/client.js`（预构建模块装载器 bundle，注册 `settings.section`）；宿主半是 `lib/panel.js` + `lib/progress.js`。
 - **生效条件**：client 模块图在 Host 启动时组合，本版本首次加入 `dsh.client` 声明，因此需要**重启一次 Host 并刷新页面**后设置页才会出现；之后修改 `lib/client.js` 只需重启 Host 或走客户端 HMR。
 
@@ -93,8 +100,8 @@ video_read(source="https://cdn.example.com/clip.mp4?token=...", fps=0.2, max_fra
 
 `video_transcript` 是“这个视频没有人写台词，但话已经说出来了”时的答案。
 
-- **ASR（本地 whisper.cpp）**：首次使用自动下载 `whisper-cli` 与模型（默认 `small`），之后完全离线。六档模型可选：`tiny` 78MB / `base` 148MB / `small` 488MB / `medium` 1.5GB / `large-v3-turbo` 1.6GB / `large-v3` 3.1GB；`model` 省略时自动挑“已下载的最大档”。中文实测：14 分钟口播视频用 `small` 约 136 秒，115 个原始片段合并为 18 行可读台词。模型与二进制缓存在 `~/.dsh/cache/dsh-video-read/whisper/`，可在设置页一键下载并查看安装状态（大模型走后台下载 + 轮询，不会卡住 HTTP 请求）。
-- **OCR（硬字幕）**：中国教学/搬运视频的常态是“字幕烧进画面”。`ocrEngine="vision"`（默认）把底部字幕条裁出来拼成一张联系表交给视觉模型按行转写；`ocrEngine="local"` 用本机 `tesseract`（`chi_sim+eng`），完全离线、不花图片 token；`auto` 有 tesseract 就用它，否则回退视觉模型。
+- **ASR（0.8.0 起默认共享 SenseVoice，其次本地 whisper.cpp）**：`asrEngine="auto"`（默认）优先复用 `dsh-voice-mode` 已下载的 SenseVoice 模型（`%LOCALAPPDATA%\dsh-voice-mode\models\csukuangfj\`，经 profile 内的 `sherpa-onnx-node` 离线推理，零额外磁盘、自带标点与 ITN；长音频按能量门控切 ≤28s 分片，时间戳为分片边界），模型或 sherpa 缺失时自动回退 whisper.cpp；也可显式选 `sensevoice` / `whisper`。whisper.cpp 首次使用自动下载 `whisper-cli` 与模型（默认 `small`），之后完全离线，六档模型可选：`tiny` 78MB / `base` 148MB / `small` 488MB / `medium` 1.5GB / `large-v3-turbo` 1.6GB / `large-v3` 3.1GB；`model` 省略时自动挑“已下载的最大档”。中文实测：14 分钟口播视频用 `small` 约 136 秒，115 个原始片段合并为 18 行可读台词。模型与二进制缓存在 `~/.dsh/cache/dsh-video-read/whisper/`，可在设置页一键下载/删除并查看安装状态（大模型走后台下载 + 轮询，不会卡住 HTTP 请求）。共享 SenseVoice 模型只读、永远不会被本插件的删除/清理动作触碰。
+- **OCR（硬字幕）**：中国教学/搬运视频的常态是“字幕烧进画面”。`ocrEngine="auto"`（默认）有本机 `tesseract` 就用它（`chi_sim+eng`，完全离线、不花图片 token），缺失时回退视觉模型；`ocrEngine="vision"` 把底部字幕条裁出来拼成一张联系表交给视觉模型按行转写；`ocrEngine="local"` 强制本机 tesseract。
 - **默认自动**：`mode="auto"` 时先看官方字幕，有就直接用；没有且有音频走 ASR；无音轨才考虑 OCR。`mode="both"` 会两路都跑并按 官方字幕 > ASR > OCR 择优（OCR 读的是像素，质量最不稳定，排最后）。
 - **结果落盘**：`<artifacts>/audio/asr.wav`、`<artifacts>/transcript/transcript.json`、`<artifacts>/transcript/ocr.json`；媒体文件比 transcript 新时自动作废重跑，同一视频二次调用直接复用（实测 136.5s → 0.0s）。
 - 返回里的 `progress.{runId,stages,elapsedMs}` 让长任务有中间状态，`quality` 说明为什么选了这个通道。
@@ -193,10 +200,11 @@ plugin_manager(action="install_bundle", target="E:\\path\\to\\dsh-video-read")
 | 配置 | 默认 | 说明 |
 | --- | --- | --- |
 | `asrEnabled` | `true` | 总开关：无字幕时是否允许本地 ASR/OCR |
-| `asrModel` | `small` | whisper 模型档位：tiny/base/small/medium/large-v3-turbo/large-v3，设置页可下载 |
-| `asrLanguage` | `auto` | 传给 whisper `-l`；zh/en/ja… |
+| `asrEngine` | `auto` | 语音识别引擎（0.8.0）：`auto` 优先复用 dsh-voice-mode 的共享 SenseVoice（零额外磁盘、带标点），缺失时回退 whisper.cpp；`sensevoice` 强制共享模型（缺失直接报错，不会下载 whisper）；`whisper` 强制本地 whisper.cpp。`asrTranslate=true` 时自动走 whisper |
+| `asrModel` | `""` | whisper 模型档位：tiny/base/small/medium/large-v3-turbo/large-v3；留空自动挑“已安装的最大档”，都没有时下载 `small`。设置页下拉实时显示每档安装状态，已安装的可一键删除（不影响共享 SenseVoice） |
+| `asrLanguage` | `auto` | 识别语言：auto/zh/en/ja/ko/yue/fr/de/es/ru；SenseVoice 支持 zh/en/ja/ko/yue，其他语言或 `asrTranslate` 走 whisper |
 | `asrThreads` | `4` | whisper 线程数（1–16） |
-| `asrTranslate` | `false` | whisper `-tr`：译成英文 |
+| `asrTranslate` | `false` | whisper `-tr`：译成英文（会强制使用 whisper 引擎） |
 | `asrVad` | `true` | 启用 Silero VAD（0.7.0）：过滤静音段、大幅降低幻听；模型 885KB 首次自动下载，二进制不支持时自动跳过 |
 | `asrPrompt` | `""` | 覆盖解码 prompt；留空时 zh/auto 注入「以下是普通话的句子。」让中文输出带标点 |
 | `clipMaxSeconds` | `600` | `video_clip` 单段时长上限（5–7200 秒），防止误把整片当片段 |
@@ -267,6 +275,7 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 - **M2（已完成）**：时间轴检索 `video_ask`、产物缓存管理 `video_cache`、Web 设置面板 + 下载/抽帧进度上报（0.3.0）、yt-dlp 首次使用时自动安装 + 通用站点兜底（0.3.1）、直链媒体 URL 快速通道（0.3.2）、安全加固：SSRF 逐跳校验 / 面板 CSRF 防护 / PE 校验（0.3.3）；可选后续：面板内手动清理缓存按钮（当前用 `video_cache action="prune"`）。
 - **M3（部分完成）**：场景切换 `video_scenes`、分镜表 `video_storyboard`（候选切点均匀抽稀，避免只看片头）；原生视频模态适配仍受 DSH 内核 content block 限制。
 - **M4（已完成，0.7.0）**：片段导出 `video_clip`（copy→reencode 自动降级 + 时长预算）、SRT/VTT 侧车导出、章节时间轴（probe 返回体 + digest 头部）、whisper Silero VAD + 中文标点 prompt（`asrVad` / `asrPrompt` / `clipMaxSeconds`）。
+- **M5（已完成，0.8.0）**：ASR 复用 dsh-voice-mode 的共享 SenseVoice（零额外磁盘、带标点）、设置页选项下拉化、模型删除与运行时缓存清理、面板轮询/响应体瘦身。
 
 ## 验证记录
 
@@ -491,6 +500,20 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 **4）whisper VAD + 中文标点**：新 `resolveVadModel()`（silero-v5.1.2，885,098 字节，官方 `whisper-vad` 仓库，hf-mirror 优先、失败自动回退 huggingface.co，`--help` 探测二进制是否支持 `--vad-model`）；VAD 失败先降级为无 VAD 重试一次再抛错。新增 `whisperPrompt()`：默认 zh/auto 注入「以下是普通话的句子。」（whisper.cpp 对中文输出默认无标点，prompt 种子让解码器输出句号/逗号），`asrPrompt` 可完全覆盖。
 
 **5）验证**：`node --check` 全过；`m15-test.mjs` **119/119**（新增 24 条：SRT/VTT 时钟与编号、maxChars 截断、最短 cue 时长、章节 end 回退/显式 end/重索引/未知时长夹紧/空输入、clip copy/reencode/无音轨/扩展名映射、whisper prompt+VAD 参数组装、panel 三个新键接受与拒绝）。真实链路：Silero URL 经 hf-mirror HEAD 验证 200/885098B。
+
+---
+
+### 2026-12-20 0.8.0 增量（UX 下拉化 + 共享 SenseVoice + 磁盘/轮询优化）
+
+**1）共享 SenseVoice 引擎**：新 `lib/sensevoice.js` 经 `sherpa-onnx-node`（从 profile 的 `node_modules` 解析）离线加载 dsh-voice-mode 已下载的 `model.int8.onnx` + `tokens.txt`（只读，不复制、不下载）；`normalizeSenseLanguage` 把 `zh-CN/zh-Hans` 等归一，`senseVoiceSupportsLanguage` 限定 zh/en/ja/ko/yue，`splitPcmForSenseVoice` 按 200ms 窗口的 RMS 能量门控在低能量处切 ≤28s 分片（不切断语音），`cleanSenseText` 去 SenseVoice 标签/空白，`buildSenseCues` 生成有序 cue 并按字幕池规则夹紧。新增 `lib/transcript.js` 抽出 `mergeCues`/`readCachedTranscript`/`writeJsonAtomic`/`shortHash`/`renderTranscriptText`/`formatClock`/`transcriptEngineId`，消除 asr↔sensevoice 循环依赖。
+
+**2）引擎路由与缓存一致性**：`transcribeWithEngine`（`lib/asr.js`）在 `auto` 下先试 SenseVoice，缺模型/sherpa 或运行失败时记录原因并回退 whisper；`engine="sensevoice"` 缺失直接报错；`asrTranslate=true` 或非 SenseVoice 语言强制 whisper；缓存 `transcript.json` 记录 `engineId`（`asr:sensevoice` / `asr:whisper`），显式引擎不匹配才重跑，自动模式复用任意已有缓存。`asrModelStatus`/`asrModelChoices` 不变。
+
+**3）模型/运行时管理 API**：`removeAsrModel(cfg,id)` 只删 `whisper/models/ggml-<id>.bin` 并返回 `{id,path,removed,freed}`（未知 id 抛错，缺失幂等）；`removeWhisperRuntime(cfg)` 清空 `whisper/bin`、删除 `ggml-silero*`、残留安装包 `ffmpeg-*.tgz/zip`/`ffprobe-*.tgz`、`downloads/*`、`tmp/*` 与未被 `ffmpeg-bin.json` 引用的 `npm-ffmpeg-*`/`npm-ffprobe-*`，保留共享 SenseVoice 与已安装 ffmpeg/whisper 模型。面板 `POST /api/dsh-video-read/asr` 新增 `remove-model` 与 `cleanup`；`describeAsr`/`list_models` 返回 `engines`、`engineId`、`shared.sensevoice`。
+
+**4）面板 UX 与省流**：`lib/client.js` 将 `asrEngine`、`asrModel`、`asrLanguage`、`ocrEngine`、`bilibiliQuality` 渲染为带说明的下拉（`asrModel` 选项显示「已安装 / 未安装 + 体积，首次使用时下载」，默认「自动检测（推荐）」）；`configSection` 按 kind 选择 select/checkbox/number；ASR 卡片显示共享 SenseVoice 徽章与字节，已安装模型带「删除」（`window.confirm` 二次确认），新增「清理运行时缓存」；面板快照的 `describeCache` 只列前 5 大项 + 计数/总量；`usePanelState` 空闲轮询 30s，响应 JSON 未变化不触发重渲染，后台标签页暂停，`document` 不可用时降级。
+
+**5）验证**：`node --check` 全过；`m15-test.mjs` **135/135**（+16：SenseVoice 语言归一/支持集/文本清洗/cue 构建/分片、`transcriptEngineId`、`removeAsrModel`、`removeWhisperRuntime`）、`panel-test.mjs` **67/67**（+15：真实临时目录清理与保留规则、`remove-model` 路由、`describeCache` 瘦身）、`client-test.mjs` **45/45**（+16：五类下拉渲染与写值、共享 SenseVoice 徽章、清理与删除确认/取消）、`self-test.mjs` **57/57**；真实链路：2.5s 中文 TTS 经共享 SenseVoice 正确转写（带标点）。
 
 ---
 

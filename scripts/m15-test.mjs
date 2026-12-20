@@ -480,6 +480,64 @@ check('panel accepts 0.7 config keys', vadPatch.ok && vadPatch.patch.asrVad === 
 const badVadPatch = sanitizeConfigPatch({ asrVad: 'sure', clipMaxSeconds: 1 }, {})
 check('panel rejects bad 0.7 values', !badVadPatch.ok && badVadPatch.errors.length === 2, JSON.stringify(badVadPatch))
 
+// 0.8.0: shared SenseVoice engine pure helpers.
+import { buildSenseCues, cleanSenseText, normalizeSenseLanguage, senseVoiceSupportsLanguage, splitPcmForSenseVoice } from '../lib/sensevoice.js'
+import { transcriptEngineId } from '../lib/transcript.js'
+import { asrModelPath, removeAsrModel, removeWhisperRuntime } from '../lib/asr.js'
+
+check('sense language maps Cantonese variants to yue before Mandarin', normalizeSenseLanguage('zh-HK') === 'yue' && normalizeSenseLanguage('zh-yue-HK') === 'yue' && normalizeSenseLanguage('yue') === 'yue', normalizeSenseLanguage('zh-HK'))
+check('sense language maps Mandarin/English/Japanese/Korean prefixes', normalizeSenseLanguage('zh-CN') === 'zh' && normalizeSenseLanguage('en-US') === 'en' && normalizeSenseLanguage('ja-JP') === 'ja' && normalizeSenseLanguage('ko') === 'ko')
+check('sense language falls back to auto for unsupported or empty values', normalizeSenseLanguage('fr') === 'auto' && normalizeSenseLanguage('') === 'auto' && normalizeSenseLanguage(null) === 'auto')
+check('sense engine reports supported languages honestly', senseVoiceSupportsLanguage('auto') && senseVoiceSupportsLanguage('zh') && senseVoiceSupportsLanguage('yue') && !senseVoiceSupportsLanguage('fr'))
+check('sense text strips metadata tags and collapses spaces', cleanSenseText('<|zh|><|NEUTRAL|>你好   世界<|BGM|>') === '你好 世界', JSON.stringify(cleanSenseText('<|zh|><|NEUTRAL|>你好   世界<|BGM|>')))
+check('sense text drops pure punctuation and empty markers', cleanSenseText('<|zh|>...。!') === '' && cleanSenseText(null) === '')
+const senseCues = buildSenseCues([{ from: 5, to: 6.5, text: '<|zh|>第二句' }, { from: 0, to: 1.2, text: '第一句' }, { from: 2, to: 2, text: '...' }])
+check('sense cues sort by time and drop empty lines', senseCues.length === 2 && senseCues[0].text === '第一句' && senseCues[1].from === 5, JSON.stringify(senseCues))
+check('sense cues clamp inverted timestamps', buildSenseCues([{ from: 3, to: 1, text: 'x' }])[0].to === 4)
+const silent = new Float32Array(16_000)
+check('sense split drops pure silence', splitPcmForSenseVoice(silent, 16_000).length === 0)
+const speech = new Float32Array(16_000 * 3)
+for (let i = 0; i < speech.length; i += 1) speech[i] = Math.sin(i * 0.1) * 0.2
+const chunks = splitPcmForSenseVoice(speech, 16_000, { maxChunkSec: 2 })
+check('sense split keeps speech and enforces the chunk cap', chunks.length === 2 && chunks.every((c) => c.to - c.from <= 2.0001) && chunks[0].from === 0, JSON.stringify(chunks))
+check('transcript engine id reads explicit and legacy sidecars', transcriptEngineId({ engineId: 'sensevoice' }) === 'sensevoice' && transcriptEngineId({ model: 'sensevoice' }) === 'sensevoice' && transcriptEngineId({ engine: 'sherpa-onnx SenseVoice' }) === 'sensevoice' && transcriptEngineId({ engine: 'whisper.cpp v1.8.2', model: 'small' }) === 'whisper' && transcriptEngineId(null) === 'whisper')
+
+// 0.8.0: model / runtime removal really frees disk and never touches the shared model.
+const removeTmp = await mkdtemp(join(tmpdir(), 'vrasr-remove-'))
+try {
+  const removeCfg = { cacheDir: join(removeTmp, 'cache') }
+  const basePath = asrModelPath(removeCfg, 'base')
+  await mkdir(join(basePath, '..'), { recursive: true })
+  await writeFile(basePath, Buffer.alloc(4096))
+  const firstRemove = await removeAsrModel(removeCfg, 'base')
+  check('removeAsrModel deletes an installed whisper model and reports freed bytes', firstRemove.removed === true && firstRemove.freed === 4096 && firstRemove.id === 'base', JSON.stringify(firstRemove))
+  let baseGone = false
+  try { await stat(basePath) } catch { baseGone = true }
+  check('removeAsrModel really removes the model file', baseGone)
+  const secondRemove = await removeAsrModel(removeCfg, 'base')
+  check('removeAsrModel is an idempotent no-op when already absent', secondRemove.removed === false && secondRemove.freed === 0)
+  let unknownThrew = false
+  try { await removeAsrModel(removeCfg, 'gigantic') } catch (error) { unknownThrew = /unknown ASR model/.test(String(error?.message ?? error)) }
+  check('removeAsrModel rejects unknown tiers', unknownThrew)
+
+  const whisperRoot = join(removeTmp, 'cache', 'whisper')
+  await mkdir(join(whisperRoot, 'bin'), { recursive: true })
+  await mkdir(join(whisperRoot, 'models'), { recursive: true })
+  await writeFile(join(whisperRoot, 'bin', 'whisper-cli.exe'), Buffer.alloc(2048))
+  await writeFile(join(whisperRoot, 'models', 'ggml-silero-v5.1.2.bin'), Buffer.alloc(1024))
+  await writeFile(join(whisperRoot, 'models', 'ggml-small.bin'), Buffer.alloc(512))
+  const runtime = await removeWhisperRuntime(removeCfg)
+  let binGone = false
+  let vadGone = false
+  let smallKept = false
+  try { await stat(join(whisperRoot, 'bin', 'whisper-cli.exe')); binGone = false } catch { binGone = true }
+  try { await stat(join(whisperRoot, 'models', 'ggml-silero-v5.1.2.bin')); vadGone = false } catch { vadGone = true }
+  try { smallKept = (await stat(join(whisperRoot, 'models', 'ggml-small.bin'))).size === 512 } catch {}
+  check('removeWhisperRuntime wipes the binary and VAD but keeps whisper models', runtime.freed === 3072 && binGone && vadGone && smallKept, JSON.stringify({ runtime, binGone, vadGone, smallKept }))
+} finally {
+  await rm(removeTmp, { recursive: true, force: true })
+}
+
 console.log(`
 ${fail ? 'FAILED' : 'ALL OK'} ${pass}/${pass + fail}`)
 if (fail) process.exitCode = 1

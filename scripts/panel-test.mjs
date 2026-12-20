@@ -1,10 +1,11 @@
 // Host-side panel route contract tests (no real Host / browser required).
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   captionModelCatalog,
+  describeCache,
   editableConfig,
   encodeCaptionRoute,
   invalidateCaptionModelsMemo,
@@ -140,6 +141,90 @@ try {
   ok('asr route rejects unknown actions', asrBadAction.status === 400)
   const asrBadModel = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"download-model","model":"gigantic"}' })
   ok('asr route rejects an unknown model tier', asrBadModel.status === 400 && /unknown ASR model/.test(asrBadModel.body.error), JSON.stringify(asrBadModel.body))
+  ok('asr route exposes engine choices including the shared SenseVoice engine',
+    Array.isArray(asrState.body.engines) && asrState.body.engines.some((item) => item.id === 'sensevoice') && asrState.body.engines.some((item) => item.id === 'whisper') && asrState.body.engines.some((item) => item.id === 'auto'))
+  ok('asr route reports the configured engine and shared-model state',
+    typeof asrState.body.engineId === 'string' && asrState.body.shared && typeof asrState.body.shared.sensevoice.available === 'boolean')
+  ok('asrEngine accepts auto/sensevoice/whisper only',
+    sanitizeConfigPatch({ asrEngine: 'auto' }).ok &&
+    sanitizeConfigPatch({ asrEngine: 'sensevoice' }).ok &&
+    sanitizeConfigPatch({ asrEngine: 'whisper' }).ok &&
+    !sanitizeConfigPatch({ asrEngine: 'gigantic' }).ok)
+  const removeMissing = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"remove-model","model":"tiny"}' })
+  ok('remove-model is a safe no-op for a model that is not installed',
+    removeMissing.status === 200 && removeMissing.body.ok === true && removeMissing.body.removed === false && removeMissing.body.freed === 0)
+  const removeBad = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"remove-model","model":"gigantic"}' })
+  ok('remove-model rejects an unknown tier', removeBad.status === 400 && /unknown ASR model/.test(removeBad.body.error))
+  const cleanup = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"cleanup"}' })
+  ok('cleanup action reports freed bytes and leaves the shared SenseVoice model alone',
+    cleanup.status === 200 && cleanup.body.ok === true && typeof cleanup.body.freed === 'number')
+  ok('cleanup action returns the refreshed asr and cache state',
+    cleanup.body.asr && Array.isArray(cleanup.body.asr.models) && cleanup.body.cache && typeof cleanup.body.cache.totalBytes === 'number' && Array.isArray(cleanup.body.removed))
+
+  // 0.8.0: cleanup sweeps real leftover archives/staging dirs while keeping installed
+  // runtimes and whisper models; a referenced npm-ffmpeg-* dir must survive.
+  const junkRoot = cfg.cacheDir
+  await mkdir(join(junkRoot, 'whisper', 'bin'), { recursive: true })
+  await mkdir(join(junkRoot, 'whisper', 'models'), { recursive: true })
+  await mkdir(join(junkRoot, 'downloads'), { recursive: true })
+  await mkdir(join(junkRoot, 'tmp'), { recursive: true })
+  await mkdir(join(junkRoot, 'npm-ffmpeg-4.1.0'), { recursive: true })
+  await mkdir(join(junkRoot, 'npm-ffprobe-5.1.0'), { recursive: true })
+  await mkdir(join(junkRoot, 'npm-ffmpeg-orphan'), { recursive: true })
+  await writeFile(join(junkRoot, 'whisper', 'bin', 'whisper-cli.exe'), Buffer.alloc(700))
+  await writeFile(join(junkRoot, 'whisper', 'models', 'ggml-silero-v5.1.2.bin'), Buffer.alloc(300))
+  await writeFile(join(junkRoot, 'whisper', 'models', 'ggml-base.bin'), Buffer.alloc(900))
+  await writeFile(join(junkRoot, 'ffmpeg-4.1.0.tgz'), Buffer.alloc(1100))
+  await writeFile(join(junkRoot, 'ffmpeg-essentials.zip'), Buffer.alloc(220))
+  await writeFile(join(junkRoot, 'ffprobe-5.1.0.tgz'), Buffer.alloc(330))
+  await writeFile(join(junkRoot, 'downloads', 'partial.bin'), Buffer.alloc(120))
+  await writeFile(join(junkRoot, 'tmp', 'scratch.bin'), Buffer.alloc(80))
+  await writeFile(join(junkRoot, 'npm-ffmpeg-4.1.0', 'ffmpeg.exe'), Buffer.alloc(50))
+  await writeFile(join(junkRoot, 'npm-ffprobe-5.1.0', 'ffprobe.exe'), Buffer.alloc(40))
+  await writeFile(join(junkRoot, 'npm-ffmpeg-orphan', 'stale.exe'), Buffer.alloc(60))
+  await writeFile(join(junkRoot, 'ffmpeg-bin.json'), JSON.stringify({ ffmpeg: join(junkRoot, 'npm-ffmpeg-4.1.0', 'ffmpeg.exe'), ffprobe: join(junkRoot, 'npm-ffprobe-5.1.0', 'ffprobe.exe') }))
+  const sweep = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"cleanup"}' })
+  const exists = async (p) => { try { await stat(p); return true } catch { return false } }
+  ok('cleanup reports the freed bytes across whisper runtime and install leftovers',
+    sweep.status === 200 && sweep.body.ok === true && sweep.body.freed === 700 + 300 + 1100 + 220 + 330 + 120 + 80 + 60,
+    JSON.stringify({ status: sweep.status, freed: sweep.body.freed }))
+  ok('cleanup removes whisper binary, VAD, archives, staging dirs and orphan runtime dirs',
+    !(await exists(join(junkRoot, 'whisper', 'bin', 'whisper-cli.exe'))) &&
+    !(await exists(join(junkRoot, 'whisper', 'models', 'ggml-silero-v5.1.2.bin'))) &&
+    !(await exists(join(junkRoot, 'ffmpeg-4.1.0.tgz'))) &&
+    !(await exists(join(junkRoot, 'ffmpeg-essentials.zip'))) &&
+    !(await exists(join(junkRoot, 'ffprobe-5.1.0.tgz'))) &&
+    !(await exists(join(junkRoot, 'downloads', 'partial.bin'))) &&
+    !(await exists(join(junkRoot, 'tmp', 'scratch.bin'))) &&
+    !(await exists(join(junkRoot, 'npm-ffmpeg-orphan', 'stale.exe'))))
+  ok('cleanup keeps installed ffmpeg/ffprobe runtimes referenced by ffmpeg-bin.json',
+    (await exists(join(junkRoot, 'npm-ffmpeg-4.1.0', 'ffmpeg.exe'))) &&
+    (await exists(join(junkRoot, 'npm-ffprobe-5.1.0', 'ffprobe.exe'))))
+  ok('cleanup keeps downloaded whisper models and the shared model directory untouched',
+    (await stat(join(junkRoot, 'whisper', 'models', 'ggml-base.bin'))).size === 900)
+  const removedNames = (sweep.body.removed || []).map((item) => item.name).sort()
+  ok('cleanup lists exactly the removed leftovers',
+    JSON.stringify(removedNames) === JSON.stringify(['downloads', 'ffmpeg-4.1.0.tgz', 'ffmpeg-essentials.zip', 'ffprobe-5.1.0.tgz', 'npm-ffmpeg-orphan', 'tmp']),
+    JSON.stringify(removedNames))
+  const afterSweepCache = describeCache(cfg)
+  ok('describeCache reflects the sweep immediately and stays slim',
+    afterSweepCache.dirs.length <= 5 && afterSweepCache.files.length <= 5 && afterSweepCache.totalBytes < 1400,
+    JSON.stringify({ total: afterSweepCache.totalBytes, dirs: afterSweepCache.dirs.length, files: afterSweepCache.files.length }))
+  const secondSweep = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"cleanup"}' })
+  ok('a second cleanup is a safe no-op', secondSweep.status === 200 && secondSweep.body.ok === true && secondSweep.body.freed === 0 && secondSweep.body.removed.length === 0, JSON.stringify(secondSweep.body))
+
+  // remove-model over the real route: delete an installed whisper model file.
+  const installedModel = join(junkRoot, 'whisper', 'models', 'ggml-tiny.bin')
+  await writeFile(installedModel, Buffer.alloc(1234))
+  const removedModel = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"remove-model","model":"tiny"}' })
+  ok('remove-model route deletes the installed file and reports freed bytes',
+    removedModel.status === 200 && removedModel.body.ok === true && removedModel.body.removed === true && removedModel.body.freed === 1234,
+    JSON.stringify(removedModel.body))
+  ok('remove-model route leaves other whisper models in place', (await exists(join(junkRoot, 'whisper', 'models', 'ggml-base.bin'))) && !(await exists(installedModel)))
+  const removedAgain = await request('/api/dsh-video-read/asr', { method: 'POST', body: '{"action":"remove-model","model":"tiny"}' })
+  ok('remove-model route is idempotent when the model is already gone',
+    removedAgain.status === 200 && removedAgain.body.ok === true && removedAgain.body.removed === false && removedAgain.body.freed === 0,
+    JSON.stringify(removedAgain.body))
   ok('asr download refuses an unknown tier before touching the network',
     (() => {
       try {

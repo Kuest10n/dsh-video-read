@@ -24,7 +24,7 @@ import { detectBlackEdges } from './lib/edges.js'
 import { cacheStatus, pruneCache } from './lib/cache.js'
 import { finishRun, readSettings, startRun, updateRun } from './lib/progress.js'
 import { mountPanel, invalidateWorkspaceCacheMemo } from './lib/panel.js'
-import { asrModelChoices, asrModelStatus, downloadAsrModel, renderTranscriptText, transcribe } from './lib/asr.js'
+import { asrEngines, asrModelChoices, asrModelStatus, downloadAsrModel, renderTranscriptText, transcribeWithEngine } from './lib/asr.js'
 import { buildClipArgs, clipExtension, parseChapters, renderSrt, renderVtt } from './lib/export.js'
 import { dedupeOcrCues, readCachedOcr, transcribeHardSubs, writeOcrTranscript } from './lib/ocr.js'
 import { resolveVisionRoute } from './lib/vision.js'
@@ -73,6 +73,8 @@ const DEFAULT_CONFIG = {
   ytdlpPath: '',
   // Text channels (0.6): local ASR and hard-subtitle OCR.
   asrEnabled: true,
+  // auto = shared SenseVoice (dsh-voice-mode) when present, else whisper.cpp.
+  asrEngine: 'auto',
   // '' = pick the best model already on disk, else download `small`.
   asrModel: '',
   asrLanguage: 'auto',
@@ -1362,9 +1364,13 @@ async function readReusableTranscript(artifactsDir) {
       if (info.size < 20) continue
       const payload = JSON.parse(await readFile(candidate.file, 'utf8'))
       if (!Array.isArray(payload?.cues) || !payload.cues.length) continue
+      const isSense = candidate.kind === 'asr' && (payload?.engineId === 'sensevoice' || payload?.model === 'sensevoice' || /sensevoice/i.test(String(payload?.engine ?? '')))
       return {
         cues: payload.cues,
-        source: candidate.kind === 'asr' ? `asr:whisper-${payload.model ?? 'unknown'}` : `ocr:${payload.engine ?? 'vision'}`,
+        source: candidate.kind === 'asr'
+          ? (isSense ? 'asr:sensevoice' : `asr:whisper-${payload.model ?? 'unknown'}`)
+          : `ocr:${payload.engine ?? 'vision'}`,
+        engineId: candidate.kind === 'asr' ? (isSense ? 'sensevoice' : 'whisper') : null,
         path: candidate.file,
       }
     } catch {}
@@ -1684,7 +1690,7 @@ function transcriptTool(ctx, cfg) {
   return {
     name: 'video_transcript',
     description:
-      'Transcribe a video into timestamped text when it has no usable subtitle track. mode="asr" (default) runs whisper.cpp locally on the audio track; mode="ocr" OCRs burned-in hard subtitles from the bottom of the frame; mode="both" does both and merges. No upload, no per-token cost. Use this after video_probe says subtitle.count=0, then feed the text to your own reasoning, or call video_digest/video_ask which reuse it. Downloads the media once and caches the transcript next to it.',
+      'Transcribe a video into timestamped text when it has no usable subtitle track. mode="asr" (default) runs local ASR on the audio track: with the default asrEngine="auto" it reuses the SenseVoice model shared with dsh-voice-mode (no extra download, better punctuation), falling back to whisper.cpp when that model is absent; engine="whisper" forces whisper.cpp. mode="ocr" OCRs burned-in hard subtitles from the bottom of the frame; mode="both" does both and merges. No upload, no per-token cost. Use this after video_probe says subtitle.count=0, then feed the text to your own reasoning, or call video_digest/video_ask which reuse it. Downloads the media once and caches the transcript next to it.',
     parameters: {
       type: 'object',
       properties: {
@@ -1696,14 +1702,19 @@ function transcriptTool(ctx, cfg) {
         },
         model: {
           type: 'string',
-          description: `whisper.cpp model id (${asrModelChoices().map((m) => m.id).join(', ')}). Default: the largest model already downloaded, else "small".`,
+          description: `whisper.cpp model id (${asrModelChoices().map((m) => m.id).join(', ')}). Default: the largest model already downloaded, else "small". Ignored by SenseVoice.`,
+        },
+        engine: {
+          type: 'string',
+          enum: ['auto', 'sensevoice', 'whisper'],
+          description: 'ASR engine: auto (default, shared SenseVoice if available, else whisper.cpp), sensevoice (shared dsh-voice-mode model, no whisper download), or whisper (local whisper.cpp). Default from config asrEngine.',
         },
         language: { type: 'string', description: 'Spoken language ISO code (zh, en, ja, …) or "auto" to detect. Default from config asrLanguage.' },
         start: { type: 'number', description: 'Optional start second: only cues from here on are returned.' },
         end: { type: 'number', description: 'Optional end second.' },
         max_chars: { type: 'integer', minimum: 500, maximum: 200000, description: 'Cap the transcript text length (default 40000).' },
         force: { type: 'boolean', description: 'Re-run transcription even when a cached transcript exists (default false).' },
-        list_models: { type: 'boolean', description: 'Only report which whisper models are installed/downloadable, then stop.' },
+        list_models: { type: 'boolean', description: 'Only report which ASR engines and whisper models are installed/downloadable, then stop.' },
       },
       required: ['source'],
       additionalProperties: false,
@@ -1724,6 +1735,8 @@ function transcriptTool(ctx, cfg) {
           ok: true,
           models,
           choices: asrModelChoices(),
+          engines: asrEngines(),
+          asrEngine: cfg.asrEngine || 'auto',
           active: installed.length ? installed[installed.length - 1].id : cfg.asrModel || 'small',
           installed: installed.map((model) => model.id),
           textChannel: {
@@ -1731,9 +1744,16 @@ function transcriptTool(ctx, cfg) {
             ocrAvailable: Boolean(route.capable) || cfg.ocrEngine === 'local',
             visionRoute: route.capable ? `${route.provider}/${route.model}` : null,
           },
-          note: installed.length
-            ? `${installed.length} model(s) ready; ${installed[installed.length - 1].id} is used when model is omitted.`
-            : 'No ASR model is installed yet; video_transcript downloads one on first use.',
+          note: (() => {
+            const sense = asrEngines().find((item) => item.id === 'sensevoice')
+            const senseNote = sense?.available
+              ? 'Shared SenseVoice is available: engine="auto" uses it with no extra download.'
+              : 'Shared SenseVoice is not available (dsh-voice-mode model or sherpa-onnx missing); engine="auto" falls back to whisper.cpp.'
+            const whisperNote = installed.length
+              ? `${installed.length} whisper model(s) ready; ${installed[installed.length - 1].id} is used when whisper runs and model is omitted.`
+              : 'No whisper model is installed yet; whisper downloads one on first use.'
+            return `${senseNote} ${whisperNote}`
+          })(),
         }
       }
       const source = String(args?.source ?? '').trim()
@@ -1776,10 +1796,12 @@ function transcriptTool(ctx, cfg) {
           } else if (meta.hasAudio === false) {
             notes.push('this video has no audio track, so ASR was skipped')
           } else {
-            updateRun(progress, 'asr', { detail: `model ${args?.model || cfg.asrModel || 'auto'}` })
+            const engine = args?.engine || cfg.asrEngine || 'auto'
+            updateRun(progress, 'asr', { detail: `engine ${engine}${args?.model || cfg.asrModel ? ` · model ${args.model || cfg.asrModel}` : ''}` })
             try {
-              asr = await transcribe(meta.ffmpeg, mediaFile, {
+              asr = await transcribeWithEngine(meta.ffmpeg, mediaFile, {
                 cfg,
+                engine,
                 model: args?.model || cfg.asrModel,
                 language: args?.language || cfg.asrLanguage || 'auto',
                 outDir,
@@ -1788,7 +1810,7 @@ function transcriptTool(ctx, cfg) {
                 log: (line) => updateRun(progress, 'asr', { detail: line }),
               })
               notes.push(
-                `ASR: ${asr.cues.length} line(s) from ${asr.model} in ${(asr.elapsedMs / 1000).toFixed(1)}s` +
+                `ASR: ${asr.cues.length} line(s) from ${asr.engineId === 'sensevoice' ? 'sensevoice' : asr.model} in ${(asr.elapsedMs / 1000).toFixed(1)}s` +
                   `${asr.cached ? ' (reused the cached transcript)' : ''}` +
                   `${asr.modelDownloaded ? ' (model downloaded now)' : ''}`,
               )
@@ -1840,7 +1862,7 @@ function transcriptTool(ctx, cfg) {
         // ASR next (it is real speech), OCR last (a machine reading of pixels).
         const pools = []
         if (official.length) pools.push({ source: meta.subtitles?.source ?? 'subtitle', quality: 'official', cues: official })
-        if (asr?.cues?.length) pools.push({ source: `asr:whisper-${asr.model}`, quality: 'asr', cues: asr.cues })
+        if (asr?.cues?.length) pools.push({ source: asr.engineId === 'sensevoice' ? 'asr:sensevoice' : `asr:whisper-${asr.model}`, quality: 'asr', cues: asr.cues })
         if (ocr?.cues?.length) pools.push({ source: `ocr:${ocr.engine}`, quality: 'ocr', cues: dedupeOcrCues(ocr.cues) })
         const forced = mode === 'ocr' ? 'ocr' : mode === 'asr' ? 'asr' : null
         const ordered = forced ? [...pools].sort((a, b) => Number(b.quality === forced) - Number(a.quality === forced)) : pools
@@ -1885,7 +1907,7 @@ function transcriptTool(ctx, cfg) {
               count: pool.cues.length,
             })),
             asr: asr
-              ? { model: asr.model, language: asr.language, cues: asr.cues.length, rawCues: asr.rawCues, elapsedMs: asr.elapsedMs, jsonPath: asr.jsonPath }
+              ? { model: asr.model, engineId: asr.engineId ?? 'whisper', engine: asr.engine ?? null, language: asr.language, cues: asr.cues.length, rawCues: asr.rawCues, elapsedMs: asr.elapsedMs, jsonPath: asr.jsonPath }
               : null,
             ocr: ocr ? { engine: ocr.engine, cues: ocr.cues.length, frames: ocr.frames, elapsedMs: ocr.elapsedMs } : null,
             chosen: chosen?.source ?? null,
@@ -2055,7 +2077,7 @@ export function apply(ctx, config = {}) {
   try { llmRuntime = ctx.get('llm') ?? ctx.llm ?? null } catch {}
   const mountPanelRoutes = (hostCtx) => {
     try {
-      mountPanel({ ctx: hostCtx, cfg, version: '0.7.0', llm: llmRuntime })
+      mountPanel({ ctx: hostCtx, cfg, version: '0.8.0', llm: llmRuntime })
     } catch {}
   }
   try {

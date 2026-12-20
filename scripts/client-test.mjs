@@ -25,11 +25,17 @@ const source = readFileSync(file, 'utf8')
 const registrations = []
 let loadCall = null
 
+let confirmCalls = 0
+let confirmAnswer = true
 const windowStub = {
   __ModuleLoader__: {
     load(options) {
       loadCall = options
     },
+  },
+  confirm(message) {
+    confirmCalls += 1
+    return confirmAnswer
   },
 }
 
@@ -149,7 +155,21 @@ panelModule.apply(ctx)
 const panelEntry = registrations[0]
 const fixture = {
   version: '0.5.5',
-  config: { maxFrames: 16, quality: 3, bilibiliQuality: 64, autoDownloadFfmpeg: true, captionProvider: 'vision-provider', captionModel: 'vision-model' },
+  config: { maxFrames: 16, quality: 3, bilibiliQuality: 64, autoDownloadFfmpeg: true, captionProvider: 'vision-provider', captionModel: 'vision-model', asrEngine: 'auto', asrModel: '', asrLanguage: 'auto', ocrEngine: 'auto' },
+  asr: {
+    models: [{ id: 'base', file: 'ggml-base.bin', label: 'Base', expectedBytes: 147951465, present: true, bytes: 147951465 }],
+    choices: [{ id: 'tiny', label: 'Tiny', bytes: 77691713 }, { id: 'base', label: 'Base', bytes: 147951465 }],
+    downloads: [],
+    active: [],
+    engines: [
+      { id: 'auto', label: '自动检测（优先共享 SenseVoice，其次 whisper.cpp）', available: true },
+      { id: 'sensevoice', label: 'SenseVoice（共享 dsh-voice-mode 模型）', available: true },
+      { id: 'whisper', label: 'whisper.cpp（本插件独立模型）', available: true },
+    ],
+    engine: 'whisper.cpp',
+    engineId: 'auto',
+    shared: { sensevoice: { available: true, note: '', modelBytes: 228000000 } },
+  },
   captionModels: {
     selected: captionValue,
     current: { provider: 'vision-provider', model: 'vision-model' },
@@ -166,11 +186,16 @@ const originalFetch = globalThis.fetch
 const originalDocument = globalThis.document
 let fetchedPath = ''
 let postedConfig = null
+const postedBodies = []
 let removedVisibilityListener = false
 globalThis.fetch = async (path, options) => {
   fetchedPath = String(path)
   if (options?.body) {
+    postedBodies.push({ path: String(path), body: JSON.parse(options.body) })
     try { postedConfig = JSON.parse(options.body).config } catch {}
+    if (String(path).endsWith('/asr')) {
+      return { ok: true, json: async () => ({ ok: true, freed: 4096, removed: [] }) }
+    }
   }
   return { ok: true, json: async () => fixture }
 }
@@ -213,6 +238,60 @@ try {
     postedConfig.captionModel === 'vision-model' &&
     !Object.prototype.hasOwnProperty.call(postedConfig, 'captionRoute'),
     JSON.stringify(postedConfig))
+
+  // 0.8.0: dropdowns backed by live panel state + model management actions.
+  const asrEngineSelect = rendered.find((node) => node.type === 'select' && node.props['aria-label'] === '语音识别引擎')
+  check('ASR engine renders as a select with the live engine options', Boolean(asrEngineSelect) && asrEngineSelect.props.value === 'auto' &&
+    rendered.some((node) => node.type === 'option' && node.props.value === 'sensevoice') &&
+    rendered.some((node) => node.type === 'option' && node.props.value === 'whisper'),
+    JSON.stringify(asrEngineSelect?.props))
+  asrEngineSelect.props.onChange({ target: { value: 'sensevoice' } })
+  check('selecting the ASR engine writes the whitelisted key', capturedDraft && capturedDraft.asrEngine === 'sensevoice', JSON.stringify(capturedDraft))
+  const asrModelSelect = rendered.find((node) => node.type === 'select' && node.props['aria-label'] === 'whisper 模型档位')
+  check('whisper model renders as a select with an auto-detect option', Boolean(asrModelSelect) && asrModelSelect.props.value === '' &&
+    rendered.some((node) => node.type === 'option' && node.props.value === '' && String(node.children).includes('自动检测')),
+    JSON.stringify(asrModelSelect?.props))
+  const baseOption = rendered.find((node) => node.type === 'option' && node.props.value === 'base')
+  check('installed whisper model option explains it is already installed', Boolean(baseOption) && String(baseOption.children).includes('已安装'), JSON.stringify(baseOption?.children))
+  asrModelSelect.props.onChange({ target: { value: 'tiny' } })
+  check('selecting a whisper model writes the tier id', capturedDraft && capturedDraft.asrModel === 'tiny', JSON.stringify(capturedDraft))
+  const biliSelect = rendered.find((node) => node.type === 'select' && node.props['aria-label'] === 'B站下载清晰度')
+  check('B站 quality renders as a numeric select with the recommended 720p option', Boolean(biliSelect) && biliSelect.props.value === '64' &&
+    rendered.some((node) => node.type === 'option' && node.props.value === '120'), JSON.stringify(biliSelect?.props))
+  biliSelect.props.onChange({ target: { value: '80' } })
+  check('B站 quality select coerces the value to a number', capturedDraft && capturedDraft.bilibiliQuality === 80, JSON.stringify(capturedDraft))
+  const langSelect = rendered.find((node) => node.type === 'select' && node.props['aria-label'] === '语音识别语言')
+  check('ASR language renders as a select including Cantonese', Boolean(langSelect) && rendered.some((node) => node.type === 'option' && node.props.value === 'yue'), JSON.stringify(langSelect?.props))
+  const ocrSelect = rendered.find((node) => node.type === 'select' && node.props['aria-label'] === '硬字幕识别引擎')
+  check('OCR engine renders as a select with auto/local/vision choices', Boolean(ocrSelect) &&
+    rendered.some((node) => node.type === 'option' && node.props.value === 'local') &&
+    rendered.some((node) => node.type === 'option' && node.props.value === 'vision'), JSON.stringify(ocrSelect?.props))
+  check('ASR model card shows the shared SenseVoice availability badge', rendered.some((node) => node.type === 'span' && String(node.children).includes('共享 SenseVoice 可用')))
+  const cleanupButton = rendered.find((node) => node.type === 'button' && node.children.includes('清理运行时缓存'))
+  check('cleanup runtime cache button is rendered', Boolean(cleanupButton))
+  if (cleanupButton) {
+    cleanupButton.props.onClick({ stopPropagation() {} })
+    await tick()
+    await tick()
+    const cleanupPost = postedBodies.find((item) => item.path.endsWith('/asr') && item.body.action === 'cleanup')
+    check('cleanup button posts the cleanup action to the asr route', Boolean(cleanupPost), JSON.stringify(postedBodies))
+  }
+  const deleteBase = rendered.find((node) => node.type === 'button' && node.props['aria-label'] === '删除 whisper 模型 base')
+  check('installed whisper model renders a delete button', Boolean(deleteBase))
+  if (deleteBase) {
+    const before = confirmCalls
+    confirmAnswer = false
+    deleteBase.props.onClick({ stopPropagation() {} })
+    await tick()
+    check('declining the confirm dialog does not post remove-model', confirmCalls === before + 1 && !postedBodies.some((item) => item.body.action === 'remove-model'))
+    confirmAnswer = true
+    deleteBase.props.onClick({ stopPropagation() {} })
+    await tick()
+    await tick()
+    const removePost = postedBodies.find((item) => item.path.endsWith('/asr') && item.body.action === 'remove-model')
+    check('confirming posts remove-model with the model id', removePost && removePost.body.model === 'base', JSON.stringify(postedBodies))
+  }
+  check('no download button is offered for an installed model', !rendered.some((node) => node.type === 'button' && node.children.includes('下载')))
 } catch (error) {
   check('panel renders a populated response', false, String(error?.stack ?? error))
 } finally {
