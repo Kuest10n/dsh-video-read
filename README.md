@@ -12,6 +12,12 @@
 
 **能力边界**：当前模型声明图片输入时才能直接看图；纯文本模型可使用字幕摘要/检索，并可通过独立视觉模型生成画面描述。没有字幕不代表插件能理解所有画面内容，此时请明确让 Agent 抽帧。插件不会绕过 DRM 或抖音风控。
 
+> **版本 0.7.0（剪辑 + 导出 + VAD）**：这一版回答“想要一个可保存的片段/字幕文件，不想只拿时间戳”。
+> ① **新增 `video_clip`**：从已可解析的视频按 `start`/`end`（秒）切出片段存到产物目录 `clips/`；默认 stream-copy（快、无损但可能非精确帧对齐），失败自动重试 libx264+AAC 重编码；默认上限 600 秒（`clipMaxSeconds` 5~7200 可调），防止误把整片当片段。
+> ② **字幕导出**：`video_transcript` 现在同时把选定字幕池的完整台词写成 `transcript/transcript.srt` + `transcript.vtt` 侧车文件，可直接喂给播放器或其他工具；返回体带 `sidecars.{srt,vtt,cues}`。
+> ③ **章节时间轴**：YouTube（及本地 ffprobe）暴露的 chapters 会进入 `video_probe` 返回体；`video_digest` 头部直接列出章节线（`Chapters: 00:00 #1 Intro · …`），无字幕视频也能先看结构再定位。
+> ④ **whisper 升级**：接入 whisper.cpp 官方 **Silero VAD**（silero-v5.1.2，首次使用自动从官方源/hf-mirror 下载 885KB，二进制不支持 `--vad-model` 时自动跳过，VAD 导致失败时自动去掉重试一次）；新增 **中文标点 prompt**（默认对 zh/auto 注入「以下是普通话的句子。」，`asrPrompt` 可覆盖为任意语言提示句），解决 whisper.cpp 中文输出无标点的问题；`asrVad`/`asrPrompt`/`clipMaxSeconds` 均可在设置页修改。
+>
 > **版本 0.6.0（文本通道 + 诚实状态）**：这一版回答“视频没有字幕时怎么办”和“结构化字段为什么说谎”。
 > ① **B 站匿名 WBI 修复**：匿名 `/x/web-interface/nav` 返回 `code=-101` 但响应体仍带 `wbi_img`，旧代码在读取前就抛错，导致无 Cookie 时字幕/取流 100% 失败。现在仅对 nav 豁免 -101，并保留“WBI 签名失败 → 非签名 playurl”回退，实测匿名可解析 DASH 流。
 > ② **新增 `video_transcript`**：本地 **whisper.cpp ASR**（六档模型 tiny/base/small/medium/large-v3-turbo/large-v3，可在设置页按需下载）+ **硬字幕 OCR**（视觉模型为默认引擎，本机 tesseract 可选加速）。有官方字幕时直接复用，没有时才转写；同一视频二次调用复用 `transcript.json`（实测 136.5s → 0.0s）。
@@ -31,7 +37,8 @@
 | `video_read` | 一次完成：取流 → 抽帧（默认 1fps、上限 8，硬上限 32）→ 逐帧字幕 → 时间轴字幕 → 证据集 | 首次 | 需图片模态 |
 | `video_digest` | **纯文本**长视频摘要：把字幕（和 B 站弹幕）按时间分段成可读文本，不下载媒体、不花图片 token；没有字幕时会自动复用已生成的 ASR/OCR 文本 | 否 | 否 |
 | `video_ask` | **纯文本**时间轴检索：用问题检索字幕 + 弹幕（弹幕按弱证据降权），返回最相关的时间戳台词，再用 `video_frames mode="times"` 看画面 | 否 | 否 |
-| `video_transcript` | **纯文本**文本通道：没有字幕时用本地 whisper.cpp 做 ASR，或用视觉模型/本机 tesseract 对硬字幕做 OCR，产出带时间戳的台词；`mode="both"` 两路都跑并按质量择优 | 首次 | 否 |
+| `video_transcript` | **纯文本**文本通道：没有字幕时用本地 whisper.cpp 做 ASR，或用视觉模型/本机 tesseract 对硬字幕做 OCR，产出带时间戳的台词；`mode="both"` 两路都跑并按质量择优；同时导出 SRT/VTT 侧车文件 | 首次 | 否 |
+| `video_clip` | 按 `start`/`end`（秒）从视频切出片段保存为本地文件：默认 stream-copy，失败自动重编码；产物在 `clips/` 下，默认单段上限 600 秒 | 首次 | 否 |
 | `video_scenes` | 场景切换检测（`video_frames mode="scene"` 的专用入口），每个切换点返回一张图 | 首次 | 需图片模态 |
 | `video_shots` | B 站自带 videoshot 关键帧精灵图（10×10 瓦片）裁切，一页图片得到多个关键帧，适合长视频低成本取帧 | 否（只取精灵图） | 需图片模态 |
 | `video_storyboard` | 分镜表：场景切点（候选过多时均匀抽稀、覆盖全片）→ 每镜时间范围、最近字幕、可选 caption，并返回画面 | 首次 | 需图片模态 |
@@ -160,7 +167,7 @@ plugin_manager(action="install_bundle", target="E:\\path\\to\\dsh-video-read")
 | `cookieFile` | `""` | B 站 cookie JSON 文件（`{"cookie": "SESSDATA=...; ..."}`），只读；用于高画质与 AI 字幕。通过 bundle/settings.json 配置，不开放网页写入 |
 | `quality` | `3` | JPEG qscale（2–31 常用，越小越清晰，不是百分制） |
 | `bilibiliQuality` | `64` | B 站 qn：16=360P、32=480P、64=720P（默认）、80=1080P；高画质受账号权限限制 |
-| `maxFrames` | `32` | 单次抽帧硬上限 |
+| `maxFrames` | `16` | 单次抽帧硬上限 |
 | `imageWidth` | `1280` | 抽帧最长边 |
 | `sceneThreshold` | `0.3` | `mode="scene"` 的转场阈值 |
 | `maxTimelineCues` | `300` | 返回的时间轴字幕条数上限 |
@@ -180,6 +187,20 @@ plugin_manager(action="install_bundle", target="E:\\path\\to\\dsh-video-read")
 | `maxCaptionFrames` | `8` | 单次最多 caption 的帧数 |
 | `captionMaxTokens` | `400` | 每帧 caption 的输出 token 上限（含推理模型的思考 token） |
 | `ytdlpPath` | `""` | 指定 `yt-dlp.exe`；留空依次查 PATH / `%LOCALAPPDATA%\\Programs\\yt-dlp` / `~/.dsh/cache/dsh-video-read/bin`，都没有且 `autoDownloadYtdlp` 未关时自动安装 |
+
+### 文本通道与剪辑（0.7.0 新增/调整）
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `asrEnabled` | `true` | 总开关：无字幕时是否允许本地 ASR/OCR |
+| `asrModel` | `small` | whisper 模型档位：tiny/base/small/medium/large-v3-turbo/large-v3，设置页可下载 |
+| `asrLanguage` | `auto` | 传给 whisper `-l`；zh/en/ja… |
+| `asrThreads` | `4` | whisper 线程数（1–16） |
+| `asrTranslate` | `false` | whisper `-tr`：译成英文 |
+| `asrVad` | `true` | 启用 Silero VAD（0.7.0）：过滤静音段、大幅降低幻听；模型 885KB 首次自动下载，二进制不支持时自动跳过 |
+| `asrPrompt` | `""` | 覆盖解码 prompt；留空时 zh/auto 注入「以下是普通话的句子。」让中文输出带标点 |
+| `clipMaxSeconds` | `600` | `video_clip` 单段时长上限（5–7200 秒），防止误把整片当片段 |
+| `ocrEnabled` / `ocrFps` / `ocrLanguages` 等 | 见设置页 | 硬字幕 OCR 相关，沿用 0.6.0 |
 
 ## 排查表（错误码对照）
 
@@ -232,7 +253,7 @@ plugin_manager(action="remove_bundle", target="dsh-video-read")
 ```bash
 node scripts/self-test.mjs             # 合成视频 + 三种模式 + 纯文本降级（31 项）
 node scripts/self-test.mjs --bilibili  # 追加真实 B 站探明、取流与抽帧（37 项）
-node scripts/m15-test.mjs              # 纯函数快速冒烟：danmaku / digest / ask / shots / yt-dlp JSON / storyboard / grid / cache / panel / URL guard（60 项）
+node scripts/m15-test.mjs              # 纯函数快速冒烟：danmaku / digest / ask / shots / yt-dlp JSON / storyboard / grid / cache / panel / URL guard / SRT+VTT 导出 / 章节 / clip 参数 / VAD 参数（119 项）
 node scripts/client-test.mjs           # 客户端 bundle 契约：模块装载器注册、settings.section 注册、apply 容错（22 项）
 node scripts/panel-test.mjs            # Host 路由与安全契约：配置校验 / 同源 / 缓存确认 / 快照字段（20 项）
 ```
@@ -245,6 +266,7 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 - **M1.5（已完成）**：danmaku 时间轴、videoshot 关键帧截图、长视频文本证据链（`video_digest`）、C1 进程内视觉桥（caption）、联系表 `mode="grid"`、片尾黑帧夹紧。
 - **M2（已完成）**：时间轴检索 `video_ask`、产物缓存管理 `video_cache`、Web 设置面板 + 下载/抽帧进度上报（0.3.0）、yt-dlp 首次使用时自动安装 + 通用站点兜底（0.3.1）、直链媒体 URL 快速通道（0.3.2）、安全加固：SSRF 逐跳校验 / 面板 CSRF 防护 / PE 校验（0.3.3）；可选后续：面板内手动清理缓存按钮（当前用 `video_cache action="prune"`）。
 - **M3（部分完成）**：场景切换 `video_scenes`、分镜表 `video_storyboard`（候选切点均匀抽稀，避免只看片头）；原生视频模态适配仍受 DSH 内核 content block 限制。
+- **M4（已完成，0.7.0）**：片段导出 `video_clip`（copy→reencode 自动降级 + 时长预算）、SRT/VTT 侧车导出、章节时间轴（probe 返回体 + digest 头部）、whisper Silero VAD + 中文标点 prompt（`asrVad` / `asrPrompt` / `clipMaxSeconds`）。
 
 ## 验证记录
 
@@ -458,6 +480,18 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 
 **5）验证**：`node --check` 全过；`m15-test.mjs` **67/67**（新增 sprite CDN allowlist、URL-hash 缓存名、JPEG magic、B 站 CDN validator 导出、活跃帧目录清理）、`panel-test.mjs` **33/33**、`client-test.mjs` **29/29**、`self-test.mjs` **36/36**；`git diff --check` 通过；真机 `/api/dsh-video-read/panel` 返回 `version=0.5.5` 且 `captionModels` 可用。
 
+### 2026-12-19 0.7.0 增量（剪辑 + 导出 + VAD）
+
+**1）`video_clip` 片段导出**：新工具从已解析视频按 `start`/`end`（秒）切出文件到产物目录 `clips/clip-<起>-<止>.<容器>`。默认 `mode="copy"`（stream-copy，快但帧对齐依赖关键帧），失败自动以 libx264+AAC 重编码重试一次（`-crf 23 -preset veryfast`，无音轨时 `-an`）；`clipMaxSeconds`（默认 600，5–7200）限制单段时长，防止误把整片当片段；输出扩展名按源容器白名单映射（mkv→mkv、webm→webm、未知→mp4）。
+
+**2）SRT/VTT 侧车**：`video_transcript` 选定字幕池后把**完整** cue 池写成 `transcript/transcript.srt` 与 `.vtt`（不受查询区间过滤影响），返回体新增 `sidecars:{srt,vtt,cues}`；SRT 最短 cue 时长夹到 200ms、maxChars 截断只影响文本渲染不落盘。
+
+**3）章节时间轴**：`resolveSource` 收集 YouTube chapters（`chapters[].start_time/title`）与本地 ffprobe `format.tags` 章节；`video_probe` 返回体带 `chapters`，`video_digest` 头部新增 `Chapters: 00:00 #1 标题 · …` 行（上限 30 条），无字幕视频也能先看结构。
+
+**4）whisper VAD + 中文标点**：新 `resolveVadModel()`（silero-v5.1.2，885,098 字节，官方 `whisper-vad` 仓库，hf-mirror 优先、失败自动回退 huggingface.co，`--help` 探测二进制是否支持 `--vad-model`）；VAD 失败先降级为无 VAD 重试一次再抛错。新增 `whisperPrompt()`：默认 zh/auto 注入「以下是普通话的句子。」（whisper.cpp 对中文输出默认无标点，prompt 种子让解码器输出句号/逗号），`asrPrompt` 可完全覆盖。
+
+**5）验证**：`node --check` 全过；`m15-test.mjs` **119/119**（新增 24 条：SRT/VTT 时钟与编号、maxChars 截断、最短 cue 时长、章节 end 回退/显式 end/重索引/未知时长夹紧/空输入、clip copy/reencode/无音轨/扩展名映射、whisper prompt+VAD 参数组装、panel 三个新键接受与拒绝）。真实链路：Silero URL 经 hf-mirror HEAD 验证 200/885098B。
+
 ---
 
 ### 2026-11-14 0.5.4 增量（视觉描述模型下拉 / 一致性修复）
@@ -516,4 +550,3 @@ node scripts/panel-test.mjs            # Host 路由与安全契约：配置校�
 - 提交市场索引：`dsh-community-plugins` 的 `community.json`（id `dsh-video-read`，repo 指向上面的仓库）
 - 许可证：Apache License 2.0，见 [LICENSE](LICENSE)
 - 问题反馈：<https://github.com/Kuest10n/dsh-video-read/issues>
-

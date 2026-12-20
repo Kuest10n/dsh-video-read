@@ -8,11 +8,11 @@
  * image input; text-only models get a metadata/subtitle fallback instead.
  */
 import { basename, join } from 'node:path'
-import { readFile, readdir, rm, stat as fsStat, unlink } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rm, stat as fsStat, unlink, writeFile } from 'node:fs/promises'
 import { cpus } from 'node:os'
 
 import { persistJson, resolveSource } from './lib/sources.js'
-import { extractEven, extractFrames, extractScene, resolveFfmpeg } from './lib/ffmpeg.js'
+import { extractEven, extractFrames, extractScene, resolveFfmpeg, run } from './lib/ffmpeg.js'
 import { rankEvidence } from './lib/ask.js'
 import { captionFrames } from './lib/caption.js'
 import { fetchDanmaku } from './lib/danmaku.js'
@@ -25,6 +25,7 @@ import { cacheStatus, pruneCache } from './lib/cache.js'
 import { finishRun, readSettings, startRun, updateRun } from './lib/progress.js'
 import { mountPanel, invalidateWorkspaceCacheMemo } from './lib/panel.js'
 import { asrModelChoices, asrModelStatus, downloadAsrModel, renderTranscriptText, transcribe } from './lib/asr.js'
+import { buildClipArgs, clipExtension, parseChapters, renderSrt, renderVtt } from './lib/export.js'
 import { dedupeOcrCues, readCachedOcr, transcribeHardSubs, writeOcrTranscript } from './lib/ocr.js'
 import { resolveVisionRoute } from './lib/vision.js'
 import {
@@ -77,6 +78,12 @@ const DEFAULT_CONFIG = {
   asrLanguage: 'auto',
   asrThreads: 4,
   asrTranslate: false,
+  // Silero VAD before ASR (fewer hallucinations on silence) and a decoder
+  // prompt that coaxes punctuated Chinese out of whisper.cpp.
+  asrVad: true,
+  asrPrompt: '',
+  // video_clip safety budget.
+  clipMaxSeconds: 600,
   ocrEnabled: true,
   // auto = local tesseract when installed, else the vision model.
   ocrEngine: 'auto',
@@ -875,6 +882,13 @@ function buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }) {
     nextTool = 'video_digest'
     if (vision) steps.push('For anything the words do not cover, call video_frames mode="grid" with 8-16 samples instead of 1 fps.')
     else steps.push('Your route is text-only: stay on video_digest/video_ask, or configure a vision model for visual questions.')
+  } else if (Array.isArray(meta.chapters) && meta.chapters.length > 0) {
+    kind = 'chapters'
+    steps.push(
+      `This video exposes ${meta.chapters.length} chapter(s): call video_digest to get the chapter timeline, ` +
+        'then video_frames mode="times" at chapter starts you care about.',
+    )
+    nextTool = 'video_digest'
   } else if (hasVideo === false) {
     kind = 'audio-only'
     steps.push('playurl returned no video stream (VIP/purchase/region lock), so frame sampling cannot work here.')
@@ -972,6 +986,7 @@ function probeValue(meta, route, cfg = {}) {
       hasAudio: meta.hasAudio ?? meta.streams?.hasAudio ?? null,
       hasVideo: meta.hasVideo ?? meta.streams?.hasVideo ?? null,
       streams: meta.streams ?? null,
+      chapters: Array.isArray(meta.chapters) ? meta.chapters : null,
       artwork: meta.cover ?? null,
       page: meta.page ?? null,
       pageCount: meta.pageCount ?? null,
@@ -1277,6 +1292,7 @@ function digestTool(ctx, cfg) {
           segmentSeconds: boundedNumber(args?.segment_seconds, cfg.digestSegmentSeconds, 10, 3600),
           maxSegments: Math.round(boundedNumber(args?.max_segments, cfg.maxDigestSegments, 1, 50)),
         })
+        const chapters = Array.isArray(meta.chapters) ? meta.chapters : []
         const route = await imageRoute(ctx, exec)
         const nextAction = digestNextAction({
           sourceKind: meta.kind,
@@ -1298,6 +1314,7 @@ function digestTool(ctx, cfg) {
             totalCues: built.totalCues,
             totalDanmaku: built.totalDanmaku,
             coveredUntilSec: built.coveredUntilSec,
+            chapters: chapters.length ? chapters : null,
             danmaku: { count: danmaku.count, note: danmaku.note },
           },
         })
@@ -1315,6 +1332,11 @@ function digestTool(ctx, cfg) {
           evidenceNote: value.nextAction,
           notes: value.notes,
         })
+        if (chapters.length) {
+          value.notes = dedupeNotes(value.notes, [
+            `${chapters.length} chapter(s) available from the source metadata`,
+          ])
+        }
         finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
         return value
       } catch (error) {
@@ -1827,6 +1849,24 @@ function transcriptTool(ctx, cfg) {
           ? chosen.cues.filter((cue) => Number(cue.from) >= start - 0.2 && Number(cue.from) <= end + 0.2)
           : []
         const transcriptText = inRange.length ? renderTranscriptText(inRange, { maxChars }) : ''
+        // SRT/VTT sidecars from the chosen pool's FULL cue list (not the
+        // requested range): a player or another agent wants the whole file,
+        // and the range filter stays a presentation concern.
+        let sidecars = null
+        if (chosen?.cues?.length && outDir) {
+          try {
+            const transcriptDir = join(outDir, 'transcript')
+            await mkdir(transcriptDir, { recursive: true })
+            const srtPath = join(transcriptDir, 'transcript.srt')
+            const vttPath = join(transcriptDir, 'transcript.vtt')
+            await writeFile(srtPath, renderSrt(chosen.cues), 'utf8')
+            await writeFile(vttPath, renderVtt(chosen.cues), 'utf8')
+            sidecars = { srt: srtPath, vtt: vttPath, cues: chosen.cues.length }
+            notes.push(`subtitle files: ${srtPath} + ${vttPath}`)
+          } catch (error) {
+            notes.push(`sidecar export failed: ${error.message}`)
+          }
+        }
         if (!chosen) {
           notes.push(
             mode === 'auto' && official.length === 0
@@ -1853,10 +1893,107 @@ function transcriptTool(ctx, cfg) {
             cueCount: inRange.length,
             transcriptText,
             transcriptPath: asr?.jsonPath ?? null,
+            sidecars,
             mediaFile,
             progress: { runId: progress.runId, stages: progress.stages ?? [], elapsedMs: Date.now() - progress.startedAt },
           },
         })
+        finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
+        return value
+      } catch (error) {
+        finishRun(progress, { ok: false, error })
+        throw error
+      }
+    },
+  }
+}
+
+function clipTool(ctx, cfg) {
+  return {
+    name: 'video_clip',
+    description:
+      'Cut a clip from an already-resolvable video into the workspace-visible artifacts directory. mode="copy" (default) is fast and lossless but can be frame-inaccurate and format-sensitive; when it fails the tool automatically retries with mode="reencode" (libx264 + AAC). Use it when the user wants a specific segment saved as a file, e.g. "save minute 2 to 3 as a clip". Output lands next to the source artifacts under clips/.',
+    parameters: {
+      type: 'object',
+      properties: {
+        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL, or a local video file path.' },
+        start: { type: 'number', description: 'Start second (inclusive).' },
+        end: { type: 'number', description: 'End second (exclusive).' },
+        mode: { type: 'string', enum: ['copy', 'reencode'], description: 'copy (default) stream-copies; reencode always works but is slower.' },
+      },
+      required: ['source', 'start', 'end'],
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [text(jsonText(value))] },
+    timeoutMs: 30 * 60_000,
+    async execute(args, exec) {
+      const source = String(args?.source ?? '').trim()
+      if (!source) throw new Error('source is required')
+      const start = Number(args?.start)
+      const end = Number(args?.end)
+      if (!Number.isFinite(start) || start < 0) throw new Error('start must be a non-negative number of seconds')
+      if (!Number.isFinite(end) || end <= start) throw new Error('end must be a number of seconds greater than start')
+      const mode = args?.mode === 'reencode' ? 'reencode' : 'copy'
+      const progress = startRun({ cfg, source, mode: 'clip', maxFrames: null })
+      try {
+        updateRun(progress, 'resolving')
+        const meta = await resolveSource({
+          ctx,
+          cfg,
+          cwd: sessionCwd(ctx, exec),
+          signal: exec?.signal,
+          download: true,
+          source,
+          onEvent: runtimeReporter(progress),
+        })
+        const mediaFile = meta.filePath ?? meta.cachedFile ?? null
+        if (!mediaFile) throw new Error('the media file is not available locally, so it cannot be clipped')
+        const ff = meta.ffmpeg
+        if (!ff?.available) throw new Error('ffmpeg is required for clipping but is not available')
+        const outDir = meta.artifactsDir ?? meta.cacheDir
+        const clipDir = join(outDir, 'clips')
+        await mkdir(clipDir, { recursive: true })
+        const maxSeconds = Math.max(5, Number(cfg.clipMaxSeconds) || 600)
+        const clampedEnd = meta.durationSec > 0 ? Math.min(end, meta.durationSec) : end
+        if (clampedEnd - start > maxSeconds) {
+          throw new Error(
+            `clip is ${(clampedEnd - start).toFixed(0)}s; video_clip allows at most ${maxSeconds}s ` +
+              '(config clipMaxSeconds). Cut a shorter range or raise the budget in the settings panel.',
+          )
+        }
+        const output = join(clipDir, `clip-${formatClock(start).replace(/:/g, '-')}-${formatClock(clampedEnd).replace(/:/g, '-')}.${clipExtension(mediaFile)}`)
+        const notes = []
+        updateRun(progress, 'clipping', { detail: `mode=${mode} ${start}s -> ${clampedEnd}s` })
+        const started = Date.now()
+        const runClip = async (clipMode) =>
+          run(ff.ffmpeg, buildClipArgs({ input: mediaFile, output, start, end: clampedEnd, mode: clipMode, hasAudio: meta.hasAudio !== false }), {
+            signal: exec?.signal,
+            timeoutMs: 25 * 60_000,
+          })
+        let usedMode = mode
+        try {
+          await runClip(mode)
+        } catch (error) {
+          if (mode !== 'copy') throw error
+          notes.push(`copy mode failed (${error.message}); retrying with reencode`)
+          usedMode = 'reencode'
+          await runClip('reencode')
+        }
+        const outStat = await fsStat(output)
+        const value = {
+          ok: true,
+          source: publicSource(meta),
+          clip: {
+            path: output,
+            bytes: outStat.size,
+            durationSec: clampedEnd - start,
+            startSec: start,
+            endSec: clampedEnd,
+            mode: usedMode,
+            elapsedMs: Date.now() - started,
+          },
+          notes: dedupeNotes(meta.notes, notes),
+        }
         finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
         return value
       } catch (error) {
@@ -1918,7 +2055,7 @@ export function apply(ctx, config = {}) {
   try { llmRuntime = ctx.get('llm') ?? ctx.llm ?? null } catch {}
   const mountPanelRoutes = (hostCtx) => {
     try {
-      mountPanel({ ctx: hostCtx, cfg, version: '0.6.0', llm: llmRuntime })
+      mountPanel({ ctx: hostCtx, cfg, version: '0.7.0', llm: llmRuntime })
     } catch {}
   }
   try {
@@ -1932,6 +2069,7 @@ export function apply(ctx, config = {}) {
       ctx.tools.register(readTool(ctx, cfg)),
       ctx.tools.register(digestTool(ctx, cfg)),
       ctx.tools.register(transcriptTool(ctx, cfg)),
+      ctx.tools.register(clipTool(ctx, cfg)),
       ctx.tools.register(askTool(ctx, cfg)),
       ctx.tools.register(scenesTool(ctx, cfg)),
       ctx.tools.register(shotsTool(ctx, cfg)),

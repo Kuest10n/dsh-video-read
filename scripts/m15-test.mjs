@@ -2,7 +2,8 @@
 import { parseDanmakuXml } from '../lib/danmaku.js'
 import { buildSegments, digestNextAction, renderDigestText } from '../lib/digest.js'
 import { rankEvidence } from '../lib/ask.js'
-import { asrModelChoices, findAsrModel, mergeCues, parseWhisperJson, renderTranscriptText } from '../lib/asr.js'
+import { asrModelChoices, buildWhisperArgs, findAsrModel, mergeCues, parseWhisperJson, renderTranscriptText, whisperPrompt } from '../lib/asr.js'
+import { buildClipArgs, clipExtension, formatSubtitleClock, parseChapters, renderSrt, renderVtt } from '../lib/export.js'
 import { dedupeOcrCues, ocrSampleTimes, parseOcrReply, subtitleCropFilter } from '../lib/ocr.js'
 import { versionScore } from '../lib/ffmpeg.js'
 import { assertShotCdnUrl, pickShotIndices, spriteStripName, assertJpegStrip } from '../lib/shots.js'
@@ -428,6 +429,56 @@ check('ocr crop filter targets the bottom band', /crop=iw:ih\*0\.24:0:ih\*0\.74/
 // ffmpeg version comparison: a 2018 git snapshot must lose to a real release.
 check('ffmpeg version score prefers releases', versionScore('ffmpeg version 8.1.2-full_build-www.gyan.dev') > versionScore('ffmpeg version N-92722-gf22fcd4483'))
 check('ffmpeg version score orders majors', versionScore('ffmpeg version 5.1.0') > versionScore('ffmpeg version 4.1.0'))
+
+// 0.7.0: subtitle export (SRT/VTT).
+check('srt clock formats hours and millis', formatSubtitleClock(3661.5).srt === '01:01:01,500', JSON.stringify(formatSubtitleClock(3661.5)))
+check('vtt clock uses dot millis', formatSubtitleClock(75.25).vtt === '00:01:15.250', JSON.stringify(formatSubtitleClock(75.25)))
+check('srt clock clamps negatives', formatSubtitleClock(-5).srt === '00:00:00,000', JSON.stringify(formatSubtitleClock(-5)))
+const srt = renderSrt([
+  { from: 1, to: 3, text: '第一句' },
+  { from: 4, to: 6, text: '第二句' },
+])
+check('srt renders numbered blocks', srt.includes('1\n00:00:01,000 --> 00:00:03,000\n第一句') && srt.includes('2\n00:00:04,000 --> 00:00:06,000\n第二句'), srt.slice(0, 60))
+const vtt = renderVtt([{ from: 1, to: 3, text: 'hi' }])
+check('vtt starts with WEBVTT', vtt.startsWith('WEBVTT') && vtt.includes('00:00:01.000 --> 00:00:03.000'), vtt)
+check('srt maxChars truncates the pool', renderSrt(Array.from({ length: 50 }, (_, i) => ({ from: i, to: i + 1, text: `行${i}` })), { maxChars: 40 }).length < 500)
+check('srt keeps minimum cue duration', renderSrt([{ from: 5, to: 5, text: 'x' }]).includes('00:00:05,000 --> 00:00:05,200'))
+
+// 0.7.0: chapter parsing with the end/duration fallbacks.
+const chapters = parseChapters([
+  { start_time: 0, title: 'Intro' },
+  { start_time: 10, end_time: 20, title: 'Body' },
+], 30)
+check('chapters fill missing end from next start', chapters[0].end === 10 && chapters[0].title === 'Intro', JSON.stringify(chapters))
+check('chapters keep explicit ends', chapters[1].end === 20)
+check('chapters reindex from 1', chapters.every((ch, i) => ch.index === i + 1))
+check('chapters on unknown duration clamp the last end', parseChapters([{ start_time: 5, title: 'x' }])[0].end === 5)
+check('chapters reject empty input', parseChapters([]).length === 0 && parseChapters(null).length === 0)
+
+// 0.7.0: clip argument construction.
+const copyArgs = buildClipArgs({ input: 'in.mp4', output: 'out.mp4', start: 1.5, end: 3.5, mode: 'copy' })
+check('clip copy args stream-copy', JSON.stringify(copyArgs) === JSON.stringify(['-ss', '1.5', '-t', '2', '-i', 'in.mp4', '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-y', 'out.mp4']), JSON.stringify(copyArgs))
+const reencodeArgs = buildClipArgs({ input: 'in.mkv', output: 'out.mp4', start: 0, end: 10, mode: 'reencode' })
+check('clip reencode args use libx264+aac', reencodeArgs.includes('libx264') && reencodeArgs.includes('aac') && reencodeArgs.includes('-crf', '23') === false, JSON.stringify(reencodeArgs))
+check('clip reencode keeps crf 23', reencodeArgs[reencodeArgs.indexOf('-crf') + 1] === '23')
+const noAudioArgs = buildClipArgs({ input: 'in.mp4', output: 'out.mp4', start: 0, end: 4, mode: 'reencode', hasAudio: false })
+check('clip without audio drops the track', noAudioArgs.includes('-an') && !noAudioArgs.includes('aac'), JSON.stringify(noAudioArgs))
+check('clip extension whitelists media containers', clipExtension('movie.mp4') === 'mp4' && clipExtension('weird.bin') === 'mp4' && clipExtension('song.flv') === 'flv')
+
+// 0.7.0: whisper args builder + prompt/VAD behaviour (pure parts).
+const vadArgs = buildWhisperArgs({ modelPath: 'm.bin', audioPath: 'a.wav', language: 'zh', threads: 4, prefix: 'p', prompt: '你好', vadPath: 'vad.bin' })
+check('whisper args include prompt and vad', vadArgs[vadArgs.indexOf('--prompt') + 1] === '你好' && vadArgs[vadArgs.indexOf('--vad-model') + 1] === 'vad.bin', JSON.stringify(vadArgs))
+const plainArgs = buildWhisperArgs({ modelPath: 'm.bin', audioPath: 'a.wav', prefix: 'p' })
+check('whisper args omit prompt/vad when null', !plainArgs.includes('--prompt') && !plainArgs.includes('--vad-model') && plainArgs[plainArgs.indexOf('-l') + 1] === 'auto', JSON.stringify(plainArgs))
+check('whisper prompt seeds Chinese punctuation', whisperPrompt({}, 'zh') === '以下是普通话的句子。' && whisperPrompt({}, 'auto') === '以下是普通话的句子。')
+check('whisper prompt skips English', whisperPrompt({}, 'en') === null)
+check('whisper prompt honours custom override', whisperPrompt({ asrPrompt: 'my prompt' }, 'zh') === 'my prompt')
+
+// 0.7.0: panel accepts the new config keys and rejects bad values.
+const vadPatch = sanitizeConfigPatch({ asrVad: false, asrPrompt: 'p', clipMaxSeconds: 120 }, {})
+check('panel accepts 0.7 config keys', vadPatch.ok && vadPatch.patch.asrVad === false && vadPatch.patch.clipMaxSeconds === 120, JSON.stringify(vadPatch))
+const badVadPatch = sanitizeConfigPatch({ asrVad: 'sure', clipMaxSeconds: 1 }, {})
+check('panel rejects bad 0.7 values', !badVadPatch.ok && badVadPatch.errors.length === 2, JSON.stringify(badVadPatch))
 
 console.log(`
 ${fail ? 'FAILED' : 'ALL OK'} ${pass}/${pass + fail}`)

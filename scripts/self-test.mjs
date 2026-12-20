@@ -340,6 +340,50 @@ async function main() {
   )
   check('transcript ocr: contact sheet was attached', ocrCtx.saved.includes('ocr-sheet.jpg'), JSON.stringify(ocrCtx.saved))
 
+  // --- 0.7.0: video_clip end-to-end on the synthetic sample --------------
+  const clipDef = imageCtx.tools.get('video_clip')
+  const clip = await clipDef.execute({ source: file, start: 1, end: 4 }, exec)
+  check('clip: returns a file path', typeof clip.clip?.path === 'string' && clip.clip.path.includes('clips'), JSON.stringify(clip.clip))
+  const clipStat = await stat(clip.clip.path)
+  check('clip: file exists and is non-empty', clipStat.size > 10_000, `${clipStat.size}B`)
+  check('clip: reports copy mode first', clip.clip.mode === 'copy', clip.clip.mode)
+  check('clip: duration matches request', Math.abs(clip.clip.durationSec - 3) < 0.5, String(clip.clip.durationSec))
+  const clipReencode = await clipDef.execute({ source: file, start: 2, end: 5, mode: 'reencode' }, exec)
+  check('clip: explicit reencode works', clipReencode.clip?.mode === 'reencode' && clipReencode.clip.bytes > 10_000, JSON.stringify(clipReencode.clip))
+  // The 8s sample always clamps under the default 600s budget, so apply a
+  // fresh plugin instance with a shrunk budget to make the guard real.
+  // (apply() registers new tool closures; re-executing the old ones would run
+  // the old config, which is exactly the trap the first draft fell into.)
+  const budgetCtx = fakeCtx()
+  apply(budgetCtx.ctx, { clipMaxSeconds: 5 })
+  const clipTooLong = await budgetCtx.tools
+    .get('video_clip')
+    .execute({ source: file, start: 0, end: 5000 }, exec)
+    .then(() => null, (error) => error)
+  check('clip: over-budget range is refused', /video_clip allows at most/.test(String(clipTooLong?.message)), String(clipTooLong?.message))
+  const clipBadRange = await clipDef
+    .execute({ source: file, start: 5, end: 1 }, exec)
+    .then(() => null, (error) => error)
+  check('clip: inverted range is refused', /greater than start/.test(String(clipBadRange?.message)), String(clipBadRange?.message))
+
+  // --- transcript sidecars ------------------------------------------------
+  const sidecarDir = join(WORKSPACE, '.video-read', 'sample-64756aec81')
+  // Sidecars are written by video_transcript against the resolved artifacts
+  // dir; assert whichever transcript run produced one.
+  const anySidecar = imageCtx.tools.get('video_transcript')
+  const sidecarRun = await anySidecar.execute({ source: file, mode: 'ocr', force: true }, fakeExec(IMAGE_ROUTE))
+  check(
+    'transcript: sidecars exported',
+    Boolean(sidecarRun.sidecars?.srt) && Boolean(sidecarRun.sidecars?.vtt) && sidecarRun.sidecars.cues > 0,
+    JSON.stringify(sidecarRun.sidecars),
+  )
+  const srtContent = await readFile(sidecarRun.sidecars.srt, 'utf8')
+  const vttContent = await readFile(sidecarRun.sidecars.vtt, 'utf8')
+  check('transcript: srt sidecar is valid', srtContent.includes('-->') && /^\d+\n/m.test(srtContent), srtContent.slice(0, 60))
+  check('transcript: vtt sidecar is valid', vttContent.startsWith('WEBVTT'), vttContent.slice(0, 30))
+  const probeAfter = await probeDef.execute({ source: file }, exec)
+  check('probe: chapters field present', Array.isArray(probeAfter.probe?.chapters), JSON.stringify(probeAfter.probe?.chapters))
+
   // --- local read with images -------------------------------------------
   const readDef = imageCtx.tools.get('video_read')
   const read = await readDef.execute({ source: file, fps: 1, max_frames: 4 }, exec)
