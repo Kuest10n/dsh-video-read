@@ -7,7 +7,7 @@
  * to every agent preset. The image path requires a routed model that declares
  * image input; text-only models get a metadata/subtitle fallback instead.
  */
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { mkdir, readFile, readdir, rm, stat as fsStat, unlink, writeFile } from 'node:fs/promises'
 import { cpus } from 'node:os'
 
@@ -21,15 +21,19 @@ import { fetchVideoShots, materializeShots, pickShotIndices } from './lib/shots.
 import { buildStoryboard, renderStoryboardText } from './lib/storyboard.js'
 import { buildGrid } from './lib/grid.js'
 import { detectBlackEdges } from './lib/edges.js'
-import { cacheStatus, pruneCache } from './lib/cache.js'
-import { finishRun, readSettings, startRun, updateRun } from './lib/progress.js'
+import { detectBurnedSubtitles } from './lib/burned.js'
+import { autoPruneCache, cacheStatus, pruneCache } from './lib/cache.js'
+import { finishRun, readLatestRun, readRunLog, readSettings, runDiagnostics, runStatusNote, startRun, updateRun } from './lib/progress.js'
 import { mountPanel, invalidateWorkspaceCacheMemo } from './lib/panel.js'
-import { asrEngines, asrModelChoices, asrModelStatus, downloadAsrModel, renderTranscriptText, transcribeWithEngine } from './lib/asr.js'
+import { asrEngines, asrModelChoices, asrModelStatus, asrReadiness, downloadAsrModel, renderTranscriptText, transcribeWithEngine } from './lib/asr.js'
 import { buildClipArgs, clipExtension, parseChapters, renderSrt, renderVtt } from './lib/export.js'
-import { dedupeOcrCues, readCachedOcr, transcribeHardSubs, writeOcrTranscript } from './lib/ocr.js'
+import { dedupeOcrCues, ocrCacheVariant, ocrReadiness, readCachedOcr, transcribeHardSubs, writeOcrTranscript } from './lib/ocr.js'
+import { transcriptRangeKey } from './lib/transcript.js'
+import { assessTranscript, renderQualityHeader } from './lib/confidence.js'
 import { resolveVisionRoute } from './lib/vision.js'
 import {
   clampRange,
+  computeCoverage,
   formatClock,
   formatTimeline,
   frameCaption,
@@ -60,6 +64,18 @@ const DEFAULT_CONFIG = {
   maxVideoMinutes: 180,
   maxMediaBytes: 1_200_000_000,
   cacheTtlDays: 14,
+  // 0 disables the capacity rule; otherwise the oldest source directories are
+  // dropped until the cache fits again (TTL is applied first).
+  cacheMaxBytes: 2_147_483_648,
+  // Tool surface: 'reader' = the three tools a reader actually needs
+  // (video_read / video_probe / video_cache); 'full' = all 12 power tools.
+  toolSurface: 'reader',
+  // video_read transcribes automatically when the video has no official
+  // subtitle track; false keeps it frames-only.
+  readAutoTranscribe: true,
+  // Coverage warning threshold: an average gap above this many seconds marks
+  // the frame sample as a spot check rather than a watch-through.
+  coverageMaxGapSec: 30,
   pruneArtifacts: true,
   // M1.5 / M2: text evidence, captions and keyframe sprites.
   digestSegmentSeconds: 120,
@@ -103,6 +119,11 @@ const DEFAULT_CONFIG = {
   trimHead: 0,
   trimTail: 0,
   burnTimestamps: true,
+  // Probe-level hint: look for bright sharp strokes in the lower subtitle band
+  // of a local/cached video before recommending ASR vs OCR.
+  burnedHint: true,
+  // Short readable lines instead of 4x4 contact sheets for vision OCR.
+  ocrBatchSize: 8,
 }
 
 const text = (value) => ({ type: 'text', text: value })
@@ -141,10 +162,25 @@ function boundedNumber(value, fallback, min, max) {
 function boundedRange(args, durationSec) {
   const duration = Number.isFinite(Number(durationSec)) && Number(durationSec) > 0 ? Number(durationSec) : 0
   const start = Math.min(duration, Math.max(0, boundedNumber(args?.start, 0, 0, duration || Number.MAX_SAFE_INTEGER)))
+  // A start at or past the end used to clamp into an empty 0-second window
+  // that later looked like a valid (but empty) range; refuse it by name.
+  if (duration && start >= duration) {
+    throw new Error(`start (${formatClock(start)}) is at or past the end of the video (${formatClock(duration)})`)
+  }
   const end = duration
     ? Math.min(duration, Math.max(start + 0.5, boundedNumber(args?.end, duration, 0, duration)))
     : Math.max(start + 0.5, boundedNumber(args?.end, start + 0.5, 0, Number.MAX_SAFE_INTEGER))
   return { start, end }
+}
+
+/** One schema description for every tool that takes a `source`. */
+const SOURCE_DESC = 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.'
+
+/** Shared `source` validation: every tool needs the same trimmed, non-empty value. */
+function requireSource(args) {
+  const source = String(args?.source ?? '').trim()
+  if (!source) throw new Error('source is required')
+  return source
 }
 
 /**
@@ -157,9 +193,15 @@ function normalizeParams(raw) {
   const mode = params.mode === undefined ? 'even' : String(params.mode)
   if (!MODES.has(mode)) throw new Error(`mode must be one of "even", "times", "scene", "grid" (got "${mode}")`)
   const fpsInput = params.fps === undefined ? 1 : Number(params.fps)
-  const fps = Number.isFinite(fpsInput) ? Math.min(60, Math.max(0.05, fpsInput)) : 1
+  if (!Number.isFinite(fpsInput) || fpsInput <= 0 || fpsInput > 60) {
+    throw new Error(`fps must be a finite number greater than 0 and at most 60; got ${JSON.stringify(params.fps)}`)
+  }
+  const fps = fpsInput
   const maxInput = params.max_frames === undefined ? undefined : Number(params.max_frames)
-  const maxFrames = Number.isFinite(maxInput) ? Math.max(1, Math.min(32, Math.round(maxInput))) : undefined
+  if (maxInput !== undefined && (!Number.isInteger(maxInput) || maxInput < 1 || maxInput > 32)) {
+    throw new Error(`max_frames must be an integer from 1 to 32; got ${JSON.stringify(params.max_frames)}`)
+  }
+  const maxFrames = maxInput
   const startInput = params.start === undefined ? undefined : Number(params.start)
   const endInput = params.end === undefined ? undefined : Number(params.end)
   let times
@@ -336,10 +378,65 @@ function summaryText(value) {
       `Sampling: ${sampling.captured} frame(s), mode=${sampling.mode}, requested fps=${sampling.requestedFps ?? 'n/a'}, range=[${formatClock(sampling.range.start)}, ${formatClock(sampling.range.end)}]`,
     )
   }
+  if (value.coverage) {
+    const c = value.coverage
+    lines.push(
+      `Frame coverage: ${c.frames} frame(s) over ${formatClock(c.spanStartSec)}–${formatClock(c.spanEndSec)} — average gap ${Math.round(c.avgGapSec)}s, largest ${Math.round(c.maxGapSec)}s (${c.level})`,
+    )
+    if (c.warning) lines.push(`Coverage warning: ${c.warning}`)
+  }
   lines.push(`Frames on disk: ${value.framesDir ?? value.source.artifactsDir}`)
   lines.push(`Subtitles: ${value.subtitle.count} cue(s)${value.subtitle.languages?.length ? ` (${value.subtitle.languages.join(', ')})` : ''}`)
+  if (value.reader) {
+    lines.push(`Reader text: ${value.reader.textSource ?? 'none'}${value.reader.autoTranscribed ? ' (auto-transcribed)' : ''} · status=${value.reader.status ?? 'unknown'}${value.reader.partial ? ' · PARTIAL RESULT' : ''}`)
+    if (value.reader.chapters?.length) {
+      lines.push(
+        `Chapters (extractive): ${value.reader.chapters.map((chapter) => `${chapter.start}–${chapter.end} ${chapter.title}`).join(' | ')}`,
+      )
+    }
+    const qualityHeader = value.reader.transcriptQuality ? renderQualityHeader(value.reader.transcriptQuality) : ''
+    if (qualityHeader) lines.push(qualityHeader)
+    if (value.reader.note) lines.push(`Reader note: ${value.reader.note}`)
+  }
   if (value.notes?.length) lines.push(`Notes: ${value.notes.join(' | ')}`)
   return lines.join('\n')
+}
+
+/**
+ * Render video_transcript's result. An empty transcript must never render as
+ * an empty string (which the host shows as "(no output)"): failures and
+ * out-of-range requests explain themselves in text.
+ */
+function transcriptResultText(value) {
+  const body = typeof value.transcriptText === 'string' ? value.transcriptText.trim() : ''
+  if (body) return body
+  const notes = Array.isArray(value.notes) && value.notes.length ? `\nNotes: ${value.notes.join(' | ')}` : ''
+  if (value.error) {
+    const lines = [`Error ${value.error.code}: ${value.error.message}`]
+    if (value.error.hint) lines.push(`Underlying: ${value.error.hint}`)
+    const stages = Array.isArray(value.progress?.stages)
+      ? value.progress.stages.map((entry) => entry.stage).filter(Boolean)
+      : []
+    if (value.progress?.runId) {
+      lines.push(
+        `Run: ${value.progress.runId} · ${Number(value.progress.elapsedMs ?? 0)}ms` +
+          `${stages.length ? ` · stages: ${stages.join(' -> ')}` : ''}`,
+      )
+    }
+    if (value.timeoutMs !== undefined) lines.push(`Timeout budget: ${value.timeoutMs}ms${value.timedOut ? ' (expired)' : ''}`)
+    return `${lines.join('\n')}${notes}`
+  }
+  if (value.chosen) {
+    const total = Array.isArray(value.channels)
+      ? value.channels.reduce((sum, channel) => sum + Number(channel.count ?? 0), 0)
+      : 0
+    return (
+      `No cues overlap ${formatClock(value.range.start)}-${formatClock(value.range.end)}; recovered ${value.chosen} text with ${total} cue(s) outside that range.\n` +
+      `Transcript file: ${value.transcriptPath ?? 'n/a'}\n` +
+      `Widen the range, or omit start/end to read the whole transcript.${notes}`
+    )
+  }
+  return summaryText(value)
 }
 
 function frameBlocks(value, options = {}) {
@@ -450,8 +547,8 @@ async function pruneRuns(framesRoot, keep) {
 
 /**
  * Run one capture and mirror its lifecycle into the run-progress record the Web
- * panel polls (start → phases → finish/error). Progress is best effort: a broken
- * progress file must never fail a tool call, so lib/progress.js swallows writes.
+ * panel polls (start → phases → finish/error). Progress is best effort and must
+ * not fail the video call, but persistence failures are surfaced in the result.
  */
 async function capture(options) {
   const progress = startRun({
@@ -464,13 +561,24 @@ async function capture(options) {
     const value = await captureInner({ ...options, progress, onEvent: runtimeReporter(progress) })
     finishRun(progress, {
       ok: true,
+      partial: value?.reader?.partial === true,
       frames: value?.sampling?.captured ?? value?.frames?.length ?? 0,
       artifactsDir: value?.artifactsDir ?? null,
     })
-    return value
+    return attachRunDiagnostics(value, progress)
   } catch (error) {
     finishRun(progress, { ok: false, error })
     throw error
+  }
+}
+
+function attachRunDiagnostics(value, progress) {
+  const diagnostics = runDiagnostics(progress)
+  if (!diagnostics.warnings.length) return value
+  return {
+    ...value,
+    runDiagnostics: diagnostics,
+    notes: [...(Array.isArray(value?.notes) ? value.notes : []), ...diagnostics.warnings],
   }
 }
 
@@ -551,6 +659,15 @@ async function captureInner(options) {
     range.end = Math.min(range.end, Math.max(0, meta.durationSec - trimTail))
     notes.push(`trim_tail: sampling ends at ${formatClock(range.end)}`)
   }
+  // Head and tail trims can cross over each other; re-clamp so the range is
+  // never inverted (an inverted range used to pass straight into coverage and
+  // frame sampling as if it were a valid span).
+  if (range.end <= range.start) {
+    throw new Error(
+      `trim_head (${trimHead}s) and trim_tail (${trimTail}s) leave no video to sample ` +
+        `(${formatClock(meta.durationSec)} video becomes ${formatClock(range.start)}–${formatClock(range.end)})`,
+    )
+  }
   const skipEdges = params.skip_black_edges ?? cfg.skipBlackEdges ?? 'auto'
   let edges = null
   if (skipEdges !== 'never' && requestedMode !== 'times' && range.end - range.start >= 2) {
@@ -576,9 +693,103 @@ async function captureInner(options) {
     }
   }
   const mode = params.mode ?? 'even'
+  // Reader auto-text: a talking-head video with no official subtitle track
+  // would otherwise come back as a handful of frames and no words. When asked
+  // (video_read's default), transcribe the audio for the requested range and
+  // use those cues as the timeline.
+  let autoCues = null
+  let autoText = null
+  let readerTextStatus = 'not-requested'
+  let readerTextError = null
+  if (
+    options.autoText === true &&
+    !(Array.isArray(meta.subtitles?.cues) && meta.subtitles.cues.length) &&
+    meta.hasAudio !== false &&
+    cfg.asrEnabled !== false
+  ) {
+    readerTextStatus = 'running'
+    const requestedReaderBudget = Number(cfg.readAutoTranscribeTimeoutMs)
+    const readerTimeoutMs = Number.isFinite(requestedReaderBudget) && requestedReaderBudget > 0
+      ? Math.max(5_000, Math.min(480_000, Math.round(requestedReaderBudget)))
+      : Math.min(480_000, Math.max(120_000, Math.round((Number(meta.durationSec) || 0) * 500) + 60_000))
+    const readerDeadlineAt = Date.now() + readerTimeoutMs
+    const readerTimeoutController = new AbortController()
+    let readerTimedOut = false
+    const readerTimeout = setTimeout(() => {
+      readerTimedOut = true
+      readerTimeoutController.abort(new Error(`timeout_ms=${readerTimeoutMs} exceeded`))
+    }, readerTimeoutMs)
+    readerTimeout.unref?.()
+    const readerSignal = exec?.signal
+      ? AbortSignal.any([exec.signal, readerTimeoutController.signal])
+      : readerTimeoutController.signal
+    try {
+      updateRun(options.progress, 'asr', { detail: 'auto-transcribe (no subtitle track)' })
+      const asrRange =
+        range.end - range.start < meta.durationSec - 1 ? { start: range.start, end: range.end } : null
+      const result = await transcribeWithEngine(ff, meta.filePath, {
+        cfg,
+        engine: cfg.asrEngine || 'auto',
+        language: cfg.asrLanguage || 'auto',
+        outDir: meta.artifactsDir,
+        durationSec: meta.durationSec,
+        range: asrRange,
+        signal: readerSignal,
+        deadlineAt: readerDeadlineAt,
+      })
+      if (Date.now() >= readerDeadlineAt) {
+        const error = new Error(`reader auto-transcription exceeded timeout_ms=${readerTimeoutMs}`)
+        error.code = 'E_TRANSCRIPT_TIMEOUT'
+        throw error
+      }
+      if (result?.cues?.length) {
+        readerTextStatus = 'ok'
+        const assessed = assessTranscript(result.cues, {
+          engineId: result.engineId ?? 'whisper',
+          model: result.model ?? null,
+        })
+        autoCues = assessed.cues
+        autoText = {
+          source: result.engineId === 'sensevoice' ? 'asr:sensevoice' : `asr:whisper-${result.model}`,
+          engineId: result.engineId ?? 'whisper',
+          model: result.model ?? null,
+          cues: assessed.cues.length,
+          elapsedMs: result.elapsedMs ?? null,
+          quality: assessed.summary,
+        }
+        notes.push(
+          `auto-transcribed ${assessed.cues.length} line(s) with ${autoText.engineId} (no official subtitle track; machine text, not proofread)`,
+        )
+      } else {
+        readerTextStatus = 'empty'
+        notes.push('auto-transcription produced no cues; continuing with frames only')
+      }
+    } catch (error) {
+      const timedOut = readerTimedOut || Date.now() >= readerDeadlineAt || error?.code === 'E_TRANSCRIPT_TIMEOUT'
+      readerTextStatus = timedOut ? 'timed-out' : error?.name === 'AbortError' || error?.code === 'E_ABORTED' ? 'aborted' : 'failed'
+      readerTextError = {
+        code: /^[A-Z0-9_]{1,64}$/.test(String(error?.code ?? '')) ? String(error.code) : timedOut ? 'E_TRANSCRIPT_TIMEOUT' : 'E_ASR',
+        retryable: readerTextStatus === 'timed-out' || readerTextStatus === 'failed',
+        timeoutMs: readerTimeoutMs,
+      }
+      notes.push(`auto-transcription ${readerTextStatus} (${readerTextError.code}); continuing with frames only`)
+    } finally {
+      clearTimeout(readerTimeout)
+    }
+  } else if (options.autoText === true) {
+    readerTextStatus = cfg.asrEnabled === false ? 'disabled' : meta.hasAudio === false ? 'no-audio' : 'skipped'
+  }
   const isGrid = mode === 'grid'
-  const requestedFps = mode === 'even' ? Number(params.fps ?? 1) : null
-  const maxFrames = Math.max(1, Math.min(32, Number(params.max_frames ?? cfg.maxFrames ?? 16) || 16))
+  // Reader mode picks a frame count from the duration (~1 frame per minute,
+  // clamped to the 20-image attach budget) instead of a fixed 8.
+  const readerFrames = Math.max(8, Math.min(20, Math.ceil(meta.durationSec / 60)))
+  const maxFrames = Math.max(1, Math.min(32, Number(params.max_frames ?? (options.autoText ? readerFrames : cfg.maxFrames ?? 16)) || 16))
+  // The reader never asks for 1 fps: it asks for N frames spread over the
+  // span, so the reported "requested fps" is that density (not a phantom 1 fps
+  // that the cap then contradicts in the notes).
+  const spanSec = Math.max(1, (range?.end ?? meta.durationSec ?? 1) - (range?.start ?? 0))
+  const readerFps = Math.max(0.001, Number((maxFrames / spanSec).toFixed(4)))
+  const requestedFps = mode === 'even' ? Number(params.fps ?? (options.autoText ? readerFps : 1)) : null
   const runId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${mode}`
   const framesDir = join(meta.artifactsDir, 'frames', runId)
   const quality = Number(cfg.quality) || 3
@@ -687,7 +898,8 @@ async function captureInner(options) {
     }
   }
 
-  const cues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
+  const officialCues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
+  const cues = autoCues ?? officialCues
   const frames = captured.map((frame, index) => {
     const cue = nearestCue(cues, frame.time)
     return {
@@ -799,12 +1011,65 @@ async function captureInner(options) {
     options.includeTimeline === false
       ? { lines: [], truncated: false, total: cues.length, stride: 1, coversUntilSec: null }
       : formatTimeline(cues, { maxCues: Number(cfg.maxTimelineCues) || 300, maxChars: 24_000 })
+  // Honest coverage: what the sampled frames can and cannot support.
+  const coverage = computeCoverage({
+    times: withAttachments.filter((frame) => frame.path).map((frame) => frame.time),
+    spanStart: range.start,
+    spanEnd: range.end,
+    maxGapSec: Number(cfg.coverageMaxGapSec) > 0 ? Number(cfg.coverageMaxGapSec) : 30,
+  })
+  // Reader digest: when video_read is the entry point, add an extractive
+  // chapter list so the caller gets a ready-made timeline instead of raw
+  // frames. Titles are first lines, never invented summaries.
+  let reader = null
+  if (options.autoText === true) {
+    const textSource = autoText
+      ? autoText.source
+      : cues.length
+        ? meta.subtitles?.source ?? 'subtitle'
+        : null
+    const segmentSeconds = Math.max(30, Math.min(180, Math.ceil((range.end - range.start) / 8)))
+    const segments = cues.length
+      ? buildSegments({ cues, startSec: range.start, endSec: range.end, segmentSeconds, maxSegments: 8 }).segments
+      : []
+    reader = {
+      status: textSource ? (autoText ? 'ok' : 'subtitles') : readerTextStatus,
+      partial: !textSource && readerTextStatus !== 'not-requested',
+      error: readerTextError,
+      textSource,
+      transcriptQuality: autoText?.quality ?? null,
+      autoTranscribed: Boolean(autoText),
+      chapters: segments.map((segment) => ({
+        start: segment.startLabel,
+        end: segment.endLabel,
+        title: String(segment.lines?.[0] ?? '').slice(0, 80) || '(no words)',
+        cues: segment.cueCount,
+      })),
+      note: textSource
+        ? `text from ${textSource}; chapters are extractive (first line of each ~${segmentSeconds}s block), not a summary`
+        : `no text track and no ASR cues (textStatus=${readerTextStatus}): this result is visual evidence only`,
+    }
+  }
   const manifestPath = join(meta.artifactsDir, 'manifest.json')
   const value = baseValue(meta, {
     notes,
     value: {
+      ...(reader ? { reader } : {}),
+      ...(autoText
+        ? {
+            subtitle: {
+              source: autoText.source,
+              status: 'asr',
+              reason: null,
+              languages: autoText.model ? [autoText.model] : [],
+              count: autoText.cues,
+              note: `no official subtitle track: ${autoText.cues} machine-transcribed line(s) from ${autoText.engineId} (not proofread)`,
+            },
+          }
+        : {}),
       framesDir,
       manifestPath,
+      coverage,
       sampling: {
         mode: plan.mode,
         requestedFps,
@@ -845,6 +1110,7 @@ async function captureInner(options) {
     ...(storyboard ? { storyboard: storyboard.scenes } : {}),
     ...(edges ? { edges } : {}),
     coverage: {
+      ...coverage,
       timelineTruncated: Boolean(timeline.truncated),
       timelineTotal: timeline.total,
       timelineStride: timeline.stride ?? 1,
@@ -856,7 +1122,31 @@ async function captureInner(options) {
     timelineIncluded: options.includeTimeline !== false,
   })
   await pruneRuns(join(meta.artifactsDir, 'frames'), MAX_RUNS_PER_ARTIFACT)
+  await maybeAutoPrune(cfg, meta, notes)
   return value
+}
+
+/**
+ * Keep the workspace cache bounded without asking: TTL first, then capacity
+ * (oldest source directories go first). The directory this run is writing to
+ * is protected so a long read never deletes its own evidence.
+ */
+async function maybeAutoPrune(cfg, meta, notes = null) {
+  if (!meta?.artifactsDir) return null
+  const rootDir = dirname(meta.artifactsDir)
+  if (basename(rootDir) !== '.video-read') return null
+  const report = await autoPruneCache(rootDir, {
+    ttlDays: Number(cfg?.cacheTtlDays) || 0,
+    maxBytes: Number(cfg?.cacheMaxBytes) || 0,
+    protect: [basename(meta.artifactsDir)],
+  })
+  if (report?.removedCount) {
+    notes?.push(
+      `cache auto-prune removed ${report.removedCount} old source dir(s), freed ${report.removedBytes} byte(s); the current run's directory was kept`,
+    )
+    invalidateWorkspaceCacheMemo()
+  }
+  return report
 }
 
 /**
@@ -866,13 +1156,17 @@ async function captureInner(options) {
  * advice that cannot work: the model follows it, burns 32 image slots, and
  * learns nothing. Every branch below is a decision the caller can act on.
  */
-function buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }) {
+function buildRecommendation({ meta, route, cfg, subtitle, ffmpeg, burned = null, readiness = null }) {
   const cues = subtitle.count
   const hasAudio = meta.hasAudio ?? meta.streams?.hasAudio ?? null
   const hasVideo = meta.hasVideo ?? meta.streams?.hasVideo ?? null
   const vision = Boolean(route.capable)
   const captionRoute = resolveVisionRoute({ cfg, route })
   const asrReady = Boolean(cfg.asrEnabled !== false) && hasAudio !== false
+  const asrRunnable = asrReady && (readiness?.asr ? readiness.asr.ready !== false : true)
+  const ocrRunnable = Boolean(cfg.ocrEnabled !== false) && (readiness?.ocr ? readiness.ocr.ready !== false : true)
+  const burnedDetected = burned?.detected === true
+  const lowRes = Number(meta.height ?? 0) > 0 && Number(meta.height) < 480
 
   const steps = []
   let nextTool = null
@@ -897,15 +1191,29 @@ function buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }) {
     if (asrReady) {
       steps.push('Use video_transcript to transcribe the audio track instead.')
       nextTool = 'video_transcript'
+    } else if (ocrRunnable && burnedDetected) {
+      steps.push('Use video_transcript mode="ocr" to read the burned-in captions instead.')
+      nextTool = 'video_transcript'
     }
+  } else if (burnedDetected && ocrRunnable) {
+    kind = 'burned-captions'
+    steps.push(
+      'No subtitle track, but the sampled lower band shows burned-in caption strokes: call video_transcript with mode="ocr" ' +
+        '(or mode="both" to merge ASR+OCR). Do not start by sampling frames from the upper picture for the words.',
+    )
+    nextTool = 'video_transcript'
+    if (lowRes) steps.push('The frame is under 480p, so the caption strip is small: OCR (wide strips) or ASR is far more reliable than reading it off full frames.')
   } else if (asrReady && subtitle.reason !== 'not-checked') {
     // The common case the old template got wrong: a talk with no subtitle track.
     kind = 'needs-text-channel'
     steps.push(
-      'No subtitle track: call video_transcript (ASR) to get a real timestamped transcript before sampling frames. ' +
+      (asrRunnable
+        ? 'No subtitle track: call video_transcript (ASR) to get a real timestamped transcript before sampling frames. '
+        : 'No subtitle track, and no ASR engine is runnable right now (see textChannel.readiness.asr): set up SenseVoice/whisper, or call video_transcript mode="ocr". ') +
         'For burned-in captions use video_transcript with mode="ocr".',
     )
     nextTool = 'video_transcript'
+    if (lowRes) steps.push('The frame is under 480p: caption text in full frames is likely unreadable, so let OCR use the 1280px subtitle strip or use ASR.')
     if (vision) steps.push('After the transcript, use video_frames mode="times" only at the moments you actually need to see.')
     else steps.push('Your route is text-only, so the transcript is the whole answer; do not spend calls on frames.')
   } else if (!hasAudio && vision) {
@@ -920,32 +1228,62 @@ function buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }) {
   if (!ffmpeg.available) steps.push('ffmpeg is unavailable, so no frame can be sampled: set ffmpegPath or allow autoDownloadFfmpeg.')
   if (hasVideo === false) steps.push('Frame tools will fail on this source; prefer the text channels.')
 
+  // The reader surface registers only video_cache/video_probe/video_read, so a
+  // recommendation naming an unregistered tool is a dead end. Rewrite the
+  // advice for that surface instead of handing out a tool the model cannot call.
+  const readerSurface = String(cfg.toolSurface ?? 'reader') !== 'full'
+  if (readerSurface) {
+    const alias = (name) => (!name || ['video_cache', 'video_probe', 'video_read'].includes(name) ? name : 'video_read')
+    nextTool = alias(nextTool)
+    const rewrite = (text) => String(text).replace(/\bvideo_(digest|ask|transcript|frames|storyboard|danmaku|scenes)\b/g, 'video_read')
+    for (let i = 0; i < steps.length; i += 1) steps[i] = rewrite(steps[i])
+    for (let i = 0; i < steps.length; i += 1) {
+      steps[i] = steps[i]
+        .replace(/video_read mode="times"[^.]*\./g, 'video_read with start/end around the moments you care about and max_frames 1–3.')
+        .replace(/video_read mode="grid"[^.]*\./g, 'video_read with max_frames set to 8–16 for a wider visual sample.')
+    }
+    steps.unshift(
+      'This session registers only the reader surface (video_cache, video_probe, video_read): call video_read once — it picks the text/visual route itself. ' +
+        'The controllable tools named below (video_frames, video_transcript, video_digest, video_ask) are not available here.',
+    )
+  }
+
   return {
     kind,
     nextTool,
     steps,
-    fpsHint:
-      cues > 0
+    fpsHint: readerSurface
+      ? 'video_read samples evenly by default. To focus on a moment, set start/end around it and lower max_frames; increase max_frames (or fps) only for fast visual action.'
+      : cues > 0
         ? 'Prefer the transcript; when you do sample, 0.5-1 fps with mode="grid" is enough for context.'
         : 'Default 1 fps is right for speech content; use 2-5 fps only for fast visual action, and mode="times" for targeted moments.',
-    note: 'Max 32 frames per call. video_read is the one-shot wrapper; video_frames is the controllable one.',
+    note: readerSurface
+      ? 'Max 32 frames per call. Use video_read with start/end and max_frames to focus the sample.'
+      : 'Max 32 frames per call. video_read is the one-shot wrapper; video_frames is the controllable one.',
     modelFit: vision
       ? {
           kind: 'image+text',
-          use: 'The routed model can see frames: video_read for a short clip, video_frames mode="grid" to sample many moments into one image, video_storyboard for a shot-by-shot view.',
+          use: readerSurface
+            ? 'The routed model can see frames: call video_read — it samples frames and returns them with the text channels.'
+            : 'The routed model can see frames: video_read for a short clip, video_frames mode="grid" to sample many moments into one image, video_storyboard for a shot-by-shot view.',
           captionModel: captionRoute ? `${captionRoute.provider}/${captionRoute.model}` : null,
         }
       : {
           kind: 'text-only',
-          use:
-            'The routed model cannot see images. Use video_digest and video_transcript (ASR/OCR) first; frames are still written to disk but returned as text diagnostics only. ' +
-            'Select an image-capable model in the Video Reader settings panel to enable the caption bridge.',
+          use: readerSurface
+            ? 'The routed model cannot see images: call video_read — it returns the transcript/digest text, and frames are written to disk as diagnostics only. ' +
+              'Select an image-capable model in the Video Reader settings panel to enable the caption bridge.'
+            : 'The routed model cannot see images. Use video_digest and video_transcript (ASR/OCR) first; frames are still written to disk but returned as text diagnostics only. ' +
+              'Select an image-capable model in the Video Reader settings panel to enable the caption bridge.',
           captionModel: captionRoute ? `${captionRoute.provider}/${captionRoute.model}` : null,
           captionBridgeEnabled: Boolean(captionRoute),
         },
     textChannel: {
       asrAvailable: asrReady,
       ocrAvailable: Boolean(captionRoute) || Boolean(cfg.ocrEngine === 'local'),
+      asrRunnable,
+      ocrRunnable: ocrRunnable || vision,
+      readiness: readiness ?? null,
       // Say what the user gets, not what the plugin wishes it had.
       hint: cues
         ? null
@@ -955,11 +1293,17 @@ function buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }) {
     },
     edgesHint:
       'Leading/trailing black frames are skipped automatically (skipBlackEdges="auto"); pass trim_head/trim_tail to override.',
+    resolutionHint: lowRes
+      ? `This video is ${meta.width ?? '?'}x${meta.height}: under 480p. Spoken text (ASR) and the 1280px subtitle OCR strip beat reading captions off tiny full frames; full-frame sampling is still fine for layout/scene questions.`
+      : null,
+    burnedSubtitles: burned ?? null,
   }
 }
 
-function probeValue(meta, route, cfg = {}) {
+function probeValue(meta, route, cfg = {}, extras = {}) {
   const cues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
+  const burned = extras.burned ?? null
+  const readiness = extras.readiness ?? null
   const sample = formatTimeline(cues, { maxCues: 20, maxChars: 4_000 })
   const subtitle = subtitleValue(meta)
   const ffmpeg = meta.ffmpeg
@@ -987,6 +1331,11 @@ function probeValue(meta, route, cfg = {}) {
       height: meta.height ?? null,
       hasAudio: meta.hasAudio ?? meta.streams?.hasAudio ?? null,
       hasVideo: meta.hasVideo ?? meta.streams?.hasVideo ?? null,
+      lowResolution: Number(meta.height ?? 0) > 0 && Number(meta.height) < 480,
+      lowResolutionHint: Number(meta.height ?? 0) > 0 && Number(meta.height) < 480
+        ? `${meta.width ?? '?'}x${meta.height} is below 480p: prefer ASR or the 1280px OCR subtitle strip over reading captions from full frames`
+        : null,
+      burnedSubtitles: burned,
       streams: meta.streams ?? null,
       chapters: Array.isArray(meta.chapters) ? meta.chapters : null,
       artwork: meta.cover ?? null,
@@ -1015,7 +1364,8 @@ function probeValue(meta, route, cfg = {}) {
           ? 'the routed model declares video input, but DSH content blocks still have no video type; dsh-video-read returns sampled frames instead, which is the honest fallback'
           : null,
     },
-    recommended: buildRecommendation({ meta, route, cfg, subtitle, ffmpeg }),
+    textChannels: readiness,
+    recommended: buildRecommendation({ meta, route, cfg, subtitle, ffmpeg, burned, readiness }),
     notes: meta.notes ?? [],
   }
 }
@@ -1024,7 +1374,7 @@ function probeTool(ctx, cfg) {
   return {
     name: 'video_probe',
     description:
-      'Inspect a video before reading it. Call this FIRST whenever the user gives a video link (bilibili BV…/b23.tv, YouTube, or a direct mp4 URL) or a local video file and asks anything about its content. Returns metadata (title, duration, resolution, audio, subtitle languages and a short subtitle preview), the artifact directory, ffmpeg availability, and which reading path fits the current routed model (image+text vs text-only). For Bilibili this does not download the media; it only calls the public APIs (a cookie file improves quality and subtitle access).',
+      'Inspect a video before reading it. Call this FIRST whenever the user gives a video link (bilibili BV…/b23.tv, YouTube, or a direct mp4 URL) or a local video file and asks anything about its content. Returns metadata (title, duration, resolution, audio, subtitle languages and a short subtitle preview), the artifact directory, ffmpeg availability, which reading path fits the current routed model (image+text vs text-only), a readiness check for ASR (SenseVoice/whisper) and OCR (local tesseract or vision), and — for a local/cached video with no subtitle track — a heuristic burned-in-caption hint plus a low-resolution warning. For Bilibili this does not download the media; it only calls the public APIs (a cookie file improves quality and subtitle access).',
     parameters: {
       type: 'object',
       properties: {
@@ -1040,8 +1390,7 @@ function probeTool(ctx, cfg) {
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [text(jsonText(value))] },
     timeoutMs: 120_000,
     async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const progress = startRun({ cfg, source, mode: 'probe', maxFrames: null })
       try {
         updateRun(progress, 'resolving')
@@ -1060,7 +1409,22 @@ function probeTool(ctx, cfg) {
           title: meta.title ?? null,
         })
         const route = await imageRoute(ctx, exec)
-        const value = probeValue(meta, route, cfg)
+        // Root-cause hint BEFORE recommending a text channel: burned captions
+        // make OCR the right first call, and a low-res frame warns against
+        // reading subtitles off full frames. Only local/cached bytes are read.
+        const localFile = meta.filePath ?? meta.cachedFile ?? null
+        const hasCues = Array.isArray(meta.subtitles?.cues) && meta.subtitles.cues.length > 0
+        const wantBurned = cfg.burnedHint !== false && localFile && !hasCues && meta.hasVideo !== false
+        const burned = wantBurned
+          ? await detectBurnedSubtitles(meta.ffmpeg, localFile, { durationSec: meta.durationSec, signal: exec?.signal }).catch((error) => ({
+              detected: null, confidence: 'low', score: 0, samples: 0, note: `burned-caption check failed: ${error.message}`,
+            }))
+          : null
+        const [asrReady, ocrReady] = await Promise.all([
+          asrReadiness(cfg).catch((error) => ({ ready: null, note: `ASR readiness check failed: ${error.message}` })),
+          ocrReadiness(cfg, route).catch((error) => ({ ready: null, note: `OCR readiness check failed: ${error.message}` })),
+        ])
+        const value = probeValue(meta, route, cfg, { burned, readiness: { asr: asrReady, ocr: ocrReady } })
         finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
         return value
       } catch (error) {
@@ -1075,14 +1439,14 @@ function framesTool(ctx, cfg) {
   return {
     name: 'video_frames',
     description:
-      'Sample frames from a video for visual inspection. Call this when the user asks what a video looks like, what happens in it, or at specific moments. Acquires the media when needed (Bilibili DASH download + ffmpeg mux; ffmpeg is auto-downloaded on first use), then samples frames and returns them as images in time order, each labeled with its timestamp and nearest subtitle, plus a manifest under <workspace>/.video-read/. The routed model MUST declare image input; otherwise the frames are written to disk but returned as text diagnostics only. Use mode="even" with fps over a time range, mode="times" for explicit seconds, mode="scene" for scene-change detection, or mode="grid" to tile the sample into ONE contact-sheet image with burned-in timestamps (best token/coverage tradeoff when you want many frames). Leading/trailing black frames are skipped automatically. Max 32 frames per call.',
+      'Sample frames from a video for visual inspection. Call this when the user asks what a video looks like, what happens in it, or at specific moments. Acquires the media when needed (Bilibili DASH download + ffmpeg mux; ffmpeg is auto-downloaded on first use), then samples frames and returns them in time order, each labeled with its timestamp and nearest subtitle, plus a manifest under <workspace>/.video-read/. Frames are attached as images only when the routed model declares image input (or a caption route is configured for text-only models); otherwise they are written to disk and returned as text diagnostics. In grid mode a single contact-sheet image replaces per-frame images, so the 20-image cap is not wasted. Use mode="even" with fps over a time range, mode="times" for explicit seconds, mode="scene" for scene-change detection, or mode="grid" to tile the sample into ONE image with burned-in timestamps (best token/coverage tradeoff when you want many frames). For words, prefer video_transcript/video_digest — burned captions in a contact sheet shrink to unreadable size. Leading/trailing black frames are skipped automatically. Max 32 frames per call.',
     parameters: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
+        source: { type: 'string', description: SOURCE_DESC },
         fps: {
           type: 'number',
-          description: 'Frames per second for even sampling (default 1). Values above 32/max_frames saturate at max_frames; 0.05-60 accepted.',
+          description: 'Frames per second for even sampling (default 1). Any value in (0, 60] is accepted; distance between frames is 1/fps, and if duration*fps exceeds max_frames the samples are spread evenly and a note reports the cap.',
         },
         max_frames: { type: 'integer', minimum: 1, maximum: 32, description: 'Frame cap (default 16, hard max 32).' },
         mode: {
@@ -1130,8 +1494,7 @@ function framesTool(ctx, cfg) {
     },
     timeoutMs: 600_000,
     async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const params = normalizeParams(args)
       if (params.mode === 'grid') {
         // Grid = even sampling (+ optional danmaku/captions) tiled into one image.
@@ -1165,13 +1528,18 @@ function readTool(ctx, cfg) {
   return {
     name: 'video_read',
     description:
-      'One-shot video reading. Call this when the user gives a video link or file and asks what happens in it, or asks to summarize/describe/answer questions about a video. Acquires the media, samples frames (default 1 fps, capped at 8 frames per call, max 32), pairs each frame with the timeline subtitle text, and returns an ordered evidence set (images + per-frame timestamp/subtitle labels + subtitle timeline) so you can answer questions about the video. Prefer this for short clips; for long videos pass start/end, use mode via video_frames, or use video_digest for a text-only digest. Text-only models receive a metadata + subtitle-timeline + caption fallback. Leading/trailing black frames are skipped automatically; repeated calls reuse the cached download.',
+      'One-shot video reading — the default entry point: call this when the user gives a video link or file and asks what happens in it, to summarize/describe it, or to answer questions about it. It picks the route itself: acquires the media, auto-transcribes the audio when there is no official subtitle track (SenseVoice/whisper, no extra call needed; pass transcribe="off" to skip), samples frames (~1 per minute, clamped 8–20 by duration, max 32), and returns one package: an extractive chapter list with timestamps, the transcript/timeline text with its quality caveat (machine text is marked unproofread and uncertain lines are listed), the frame-coverage statistic (how dense the sample is; sparse samples are labelled spot checks), and the frames themselves as images with per-frame timestamp/subtitle labels. Text-only models get metadata + timeline + caption fallback. Leading/trailing black frames are skipped automatically; repeated calls reuse the cached download. For a text-only digest of a very long video without images, or precise moment lookup, the video_digest / video_ask tools (available when toolSurface="full") remain cheaper.',
     parameters: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
-        fps: { type: 'number', description: 'Even-sampling fps (default 1; 0.05-60 accepted, saturating at max_frames).' },
-        max_frames: { type: 'integer', minimum: 1, maximum: 32, description: 'Frame cap (default 8 for video_read, hard max 32).' },
+        source: { type: 'string', description: SOURCE_DESC },
+        fps: { type: 'number', description: 'Even-sampling fps (default 1; any value in (0, 60] accepted; excess density is spread evenly across the range up to max_frames and reported in notes).' },
+        max_frames: { type: 'integer', minimum: 1, maximum: 32, description: 'Frame cap (default: ~1 per minute of video, clamped 8–20; hard max 32).' },
+        transcribe: {
+          type: 'string',
+          enum: ['auto', 'off'],
+          description: 'auto (default) transcribes the audio when the video has no official subtitle track with a bounded budget (120s minimum, duration-based, 480s maximum); off skips ASR and returns frames only. The result.reader object reports structured text status/partial/error when ASR is unavailable, empty, aborted or times out.',
+        },
         start: { type: 'number', description: 'Optional range start in seconds (default 0).' },
         end: { type: 'number', description: 'Optional range end in seconds (default video duration).' },
         include_timeline: { type: 'boolean', description: 'Include the subtitle timeline text in the result (default true).' },
@@ -1198,10 +1566,12 @@ function readTool(ctx, cfg) {
     },
     timeoutMs: 600_000,
     async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const params = normalizeParams(args)
-      if (params.max_frames === undefined) params.max_frames = 8
+      // A reader call that omits fps is asking for a frame count, not 1 fps:
+      // leave fps unset so captureInner derives the density from max_frames.
+      if (args?.fps === undefined) params.fps = undefined
+      const autoText = args?.transcribe !== 'off' && cfg.readAutoTranscribe !== false
       return capture({
         ctx,
         cfg,
@@ -1211,6 +1581,7 @@ function readTool(ctx, cfg) {
         includeTimeline: params.include_timeline,
         captions: params.captions,
         includeDanmaku: params.include_danmaku === true,
+        autoText,
       })
     },
   }
@@ -1237,12 +1608,12 @@ function digestTool(ctx, cfg) {
     parameters: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
+        source: { type: 'string', description: SOURCE_DESC },
         start: { type: 'number', description: 'Optional start second (default 0).' },
         end: { type: 'number', description: 'Optional end second (default video duration).' },
         segment_seconds: { type: 'number', description: 'Target segment length in seconds (default 120; adapted so max_segments is respected).' },
         max_segments: { type: 'integer', minimum: 1, maximum: 50, description: 'Segment cap (default 12).' },
-        include_danmaku: { type: 'boolean', description: 'Include Bilibili danmaku lines (default true when available).' },
+        include_danmaku: { type: 'boolean', description: 'Include Bilibili danmaku lines when a text digest is built (default: on when subtitles/reused transcript exist). Pass true to fetch danmaku even for a subtitle-less video (danmaku-only digest).' },
       },
       required: ['source'],
       additionalProperties: false,
@@ -1250,8 +1621,7 @@ function digestTool(ctx, cfg) {
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [text(value.digestText ?? summaryText(value))] },
     timeoutMs: 180_000,
     async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const progress = startRun({ cfg, source, mode: 'digest', maxFrames: null })
       try {
         updateRun(progress, 'resolving')
@@ -1263,15 +1633,6 @@ function digestTool(ctx, cfg) {
         })
         const officialCues = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
         const notes = [...(meta.notes ?? [])]
-        let danmaku = { count: 0, total: 0, lines: [], note: null }
-        if (args?.include_danmaku !== false && meta.kind === 'bilibili' && meta.cid) {
-          try {
-            updateRun(progress, 'danmaku')
-            danmaku = await fetchDanmaku({ cid: meta.cid, signal: exec?.signal })
-          } catch (error) {
-            notes.push(`danmaku unavailable: ${error.message}`)
-          }
-        }
         // No official subtitle track: reuse a transcript an earlier
         // video_transcript call already wrote. Reading it is free; re-running
         // whisper here would make video_digest slow and surprising.
@@ -1284,6 +1645,24 @@ function digestTool(ctx, cfg) {
             textSource = reused.source
             notes.push(`reused an existing transcript (${reused.cues.length} line(s)) from ${reused.path}`)
           }
+        }
+        // Short-circuit before any network call: a subtitle-less video with no
+        // transcript used to fetch danmaku, find no cues, and return a digest
+        // that still had to hit the text channel. Fetch danmaku only when there
+        // is a text digest to enrich, or when the caller explicitly asks for a
+        // danmaku-only view.
+        let danmaku = { count: 0, total: 0, lines: [], note: null }
+        const wantsDanmaku = meta.kind === 'bilibili' && meta.cid && args?.include_danmaku !== false
+        const hasText = cues.length > 0
+        if (wantsDanmaku && (hasText || args?.include_danmaku === true)) {
+          try {
+            updateRun(progress, 'danmaku')
+            danmaku = await fetchDanmaku({ cid: meta.cid, signal: exec?.signal })
+          } catch (error) {
+            notes.push(`danmaku unavailable: ${error.message}`)
+          }
+        } else if (!hasText && !args?.include_danmaku) {
+          notes.push('danmaku was not fetched because no text evidence exists yet; call video_digest again with include_danmaku=true for a danmaku-only view')
         }
         const { start, end } = boundedRange(args, meta.durationSec)
         const built = buildSegments({
@@ -1386,7 +1765,7 @@ function askTool(ctx, cfg) {
     parameters: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
+        source: { type: 'string', description: SOURCE_DESC },
         question: { type: 'string', description: 'Natural-language question or keywords to retrieve moments for.' },
         limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Maximum matching lines (default 12).' },
         start: { type: 'number', description: 'Optional start second filter.' },
@@ -1475,33 +1854,6 @@ function askTool(ctx, cfg) {
   }
 }
 
-function scenesTool(ctx, cfg) {
-  return {
-    name: 'video_scenes',
-    description:
-      'Detect scene cuts in a Bilibili video or local file and return one image per detected cut (max 32) with timestamps, nearest subtitles, and a manifest. Equivalent to video_frames mode="scene" but focused on the cut list. When no cut is detected (single long shot), a middle frame is returned as a fallback and the result says so. Requires a routed model with image input; downloads the media once and reuses the cache.',
-    parameters: {
-      type: 'object',
-      properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
-        max_frames: { type: 'integer', minimum: 1, maximum: 32, description: 'Maximum cuts to return (default 16).' },
-        start: { type: 'number', description: 'Optional start second.' },
-        end: { type: 'number', description: 'Optional end second.' },
-      },
-      required: ['source'],
-      additionalProperties: false,
-    },
-    output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => frameBlocks(value) },
-    timeoutMs: 600_000,
-    async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
-      const params = normalizeParams({ ...args, mode: 'scene' })
-      return capture({ ctx, cfg, exec, source, params })
-    },
-  }
-}
-
 function shotsTool(ctx, cfg) {
   return {
     name: 'video_shots',
@@ -1521,8 +1873,7 @@ function shotsTool(ctx, cfg) {
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => frameBlocks(value) },
     timeoutMs: 300_000,
     async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const progress = startRun({ cfg, source, mode: 'shots', maxFrames: null })
       try {
         updateRun(progress, 'resolving')
@@ -1625,7 +1976,7 @@ function storyboardTool(ctx, cfg) {
     parameters: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
+        source: { type: 'string', description: SOURCE_DESC },
         start: { type: 'number', description: 'Optional range start in seconds (default 0).' },
         end: { type: 'number', description: 'Optional range end in seconds (default video duration).' },
         max_frames: { type: 'integer', minimum: 1, maximum: 32, description: 'Scene cap (default 12, hard max 32).' },
@@ -1655,13 +2006,12 @@ function storyboardTool(ctx, cfg) {
     },
     timeoutMs: 600_000,
     async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const params = normalizeParams({ ...args, mode: 'scene' })
       let effective = cfg
       if (args?.scene_threshold !== undefined) {
         const threshold = Number(args.scene_threshold)
-        if (!(threshold > 0.01 && threshold < 1)) throw new Error('scene_threshold must be between 0.01 and 1')
+        if (!Number.isFinite(threshold) || threshold < 0.02 || threshold > 0.95) throw new Error('scene_threshold must be between 0.02 and 0.95')
         effective = { ...cfg, sceneThreshold: threshold }
       }
       return capture({
@@ -1690,11 +2040,11 @@ function transcriptTool(ctx, cfg) {
   return {
     name: 'video_transcript',
     description:
-      'Transcribe a video into timestamped text when it has no usable subtitle track. mode="asr" (default) runs local ASR on the audio track: with the default asrEngine="auto" it reuses the SenseVoice model shared with dsh-voice-mode (no extra download, better punctuation), falling back to whisper.cpp when that model is absent; engine="whisper" forces whisper.cpp. mode="ocr" OCRs burned-in hard subtitles from the bottom of the frame; mode="both" does both and merges. No upload, no per-token cost. Use this after video_probe says subtitle.count=0, then feed the text to your own reasoning, or call video_digest/video_ask which reuse it. Downloads the media once and caches the transcript next to it.',
+      'Transcribe a video into timestamped text when it has no usable subtitle track. mode="asr" (default) runs local ASR on the audio track: with the default asrEngine="auto" it reuses the SenseVoice model shared with dsh-voice-mode (no extra download, better punctuation), falling back to whisper.cpp when that model is absent; engine="whisper" forces whisper.cpp. ASR runs locally, with no upload or per-token cost. mode="ocr" OCRs burned-in hard subtitles from the bottom of the frame: it uses a local tesseract binary when installed; otherwise it crops wide subtitle strips and sends them as images to the routed vision model, which uploads those images and costs tokens (probe.textChannels.ocr says which engine will run). mode="both" does both and merges. The call enforces an internal time budget (timeout_ms; default adapts to duration: max(120s, 0.5x duration + 60s), capped at 15 min) and reports a structured error with stage log on failure - it does not hang for 30 minutes. Use this after video_probe says subtitle.count=0, then feed the text to your own reasoning, or call video_digest/video_ask which reuse it. Downloads the media once and caches the transcript next to it.',
     parameters: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL (.mp4/.webm/...), or a local video file path.' },
+        source: { type: 'string', description: SOURCE_DESC },
         mode: {
           type: 'string',
           enum: ['auto', 'asr', 'ocr', 'both'],
@@ -1714,6 +2064,13 @@ function transcriptTool(ctx, cfg) {
         end: { type: 'number', description: 'Optional end second.' },
         max_chars: { type: 'integer', minimum: 500, maximum: 200000, description: 'Cap the transcript text length (default 40000).' },
         force: { type: 'boolean', description: 'Re-run transcription even when a cached transcript exists (default false).' },
+        timeout_ms: {
+          type: 'integer',
+          minimum: 5000,
+          maximum: 1800000,
+          description:
+            'Wall-clock budget for the ASR/OCR work in milliseconds (5000-1800000). Default: max(120000, video_duration_seconds*500 + 60000), capped at 900000. On expiry the channel is aborted and a structured E_TRANSCRIPT_TIMEOUT error is returned.',
+        },
         list_models: { type: 'boolean', description: 'Only report which ASR engines and whisper models are installed/downloadable, then stop.' },
       },
       required: ['source'],
@@ -1721,7 +2078,7 @@ function transcriptTool(ctx, cfg) {
     },
     output: {
       schema: { type: 'object', additionalProperties: true },
-      render: (_args, value) => [text(value.transcriptText ?? summaryText(value))],
+      render: (_args, value) => [text(transcriptResultText(value))],
     },
     // A long talk on a slow CPU can legitimately take minutes; the caller can
     // still abort, and the run directory records progress.
@@ -1756,10 +2113,10 @@ function transcriptTool(ctx, cfg) {
           })(),
         }
       }
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const mode = ['auto', 'asr', 'ocr', 'both'].includes(String(args?.mode)) ? String(args.mode) : 'auto'
       const progress = startRun({ cfg, source, mode: `transcript:${mode}`, maxFrames: null })
+      let timeoutTimer = null
       try {
         updateRun(progress, 'resolving')
         // ASR/OCR need the bytes, so this is the one text tool that downloads.
@@ -1784,11 +2141,51 @@ function transcriptTool(ctx, cfg) {
         const official = Array.isArray(meta.subtitles?.cues) ? meta.subtitles.cues : []
         const { start, end } = boundedRange(args, meta.durationSec)
         const maxChars = Math.max(500, Math.min(200_000, Number(args?.max_chars) || 40_000))
+        // An explicit start/end is a real work window: ASR/OCR decode only that
+        // span (and cache under that key), instead of transcribing an hour to
+        // return thirty seconds. With no bounds, null keeps whole-video caching.
+        const fullRange = !(start > 0.05 || (Number.isFinite(meta.durationSec) && end < meta.durationSec - 0.5))
+        const windowRange = fullRange ? null : { start, end }
 
         let asr = null
         let ocr = null
+        let asrError = null
+        let ocrError = null
         const wantsAsr = mode === 'asr' || mode === 'both' || (mode === 'auto' && !official.length)
-        const wantsOcr = mode === 'ocr' || mode === 'both'
+        let wantsOcr = mode === 'ocr' || mode === 'both'
+
+        // A transcription call must not become a black box. The timeout is
+        // finite and visible: explicit timeout_ms wins, otherwise it scales
+        // with the video (max(120s, 0.5x duration + 60s), capped at 15 min).
+        // This starts after the media is available, so download/probe time is
+        // not charged against the ASR/OCR budget.
+        let timeoutMs = null
+        let deadlineAt = null
+        let timedOut = false
+        let runSignal = exec?.signal
+        const budgetExpired = () => timedOut || (deadlineAt !== null && Date.now() >= deadlineAt)
+        const timeoutError = () => {
+          const error = new Error(`transcription exceeded timeout_ms=${timeoutMs} (${(timeoutMs / 1000).toFixed(0)}s) before finishing`)
+          error.code = 'E_TRANSCRIPT_TIMEOUT'
+          error.hint =
+            'Raise timeout_ms (or use a narrower start/end window). If the video has burned-in subtitles, call video_probe first and use mode="ocr".'
+          return error
+        }
+        if (wantsAsr || wantsOcr) {
+          const requestedTimeout = Number(args?.timeout_ms)
+          timeoutMs =
+            Number.isFinite(requestedTimeout) && requestedTimeout > 0
+              ? Math.max(5_000, Math.min(1_800_000, Math.round(requestedTimeout)))
+              : Math.min(900_000, Math.max(120_000, Math.round((Number(meta.durationSec) || 0) * 500) + 60_000))
+          deadlineAt = Date.now() + timeoutMs
+          const timeoutController = new AbortController()
+          timeoutTimer = setTimeout(() => {
+            timedOut = true
+            timeoutController.abort(new Error(`timeout_ms=${timeoutMs} exceeded`))
+          }, timeoutMs)
+          timeoutTimer.unref?.()
+          runSignal = exec?.signal ? AbortSignal.any([exec.signal, timeoutController.signal]) : timeoutController.signal
+        }
 
         if (wantsAsr) {
           if (cfg.asrEnabled === false) {
@@ -1805,8 +2202,11 @@ function transcriptTool(ctx, cfg) {
                 model: args?.model || cfg.asrModel,
                 language: args?.language || cfg.asrLanguage || 'auto',
                 outDir,
+                range: windowRange,
+                durationSec: meta.durationSec,
                 force: args?.force === true,
-                signal: exec?.signal,
+                signal: runSignal,
+                deadlineAt,
                 log: (line) => updateRun(progress, 'asr', { detail: line }),
               })
               notes.push(
@@ -1815,18 +2215,30 @@ function transcriptTool(ctx, cfg) {
                   `${asr.modelDownloaded ? ' (model downloaded now)' : ''}`,
               )
             } catch (error) {
-              notes.push(`ASR failed: ${error.message}`)
+              const isTimeout = error?.code === 'E_TIMEOUT' || error?.code === 'E_TRANSCRIPT_TIMEOUT' || budgetExpired()
+              if (isTimeout) timedOut = true
+              asrError = isTimeout ? (error?.code === 'E_TRANSCRIPT_TIMEOUT' ? error : timeoutError()) : error
+              const ready = await asrReadiness(cfg).catch(() => null)
+              notes.push(`ASR failed (${asrError.code ?? 'E_ASR'}: ${asrError.message}). ${ready?.note ?? ''}`.trim())
             }
           }
         }
+        // Auto mode falls back to OCR when ASR produced nothing: an audio-less
+        // (or music-only) lesson with burned captions is still readable text.
+        if (mode === 'auto' && !official.length && !(asr?.cues?.length) && !budgetExpired()) wantsOcr = true
 
-        if (wantsOcr) {
+        if (wantsOcr && budgetExpired()) {
+          notes.push('OCR skipped: the timeout budget was already exhausted by ASR')
+          if (!ocrError) ocrError = timeoutError()
+        }
+        if (wantsOcr && !budgetExpired()) {
           if (cfg.ocrEnabled === false) {
             notes.push('OCR is disabled in the plugin settings (ocrEnabled=false)')
           } else {
             updateRun(progress, 'ocr')
             try {
-              const cached = args?.force === true ? null : await readCachedOcr(outDir)
+              const ocrVariant = ocrCacheVariant(cfg)
+              const cached = args?.force === true ? null : await readCachedOcr(outDir, windowRange, ocrVariant)
               if (cached?.cues?.length) {
                 ocr = { cues: cached.cues, engine: cached.engine ?? 'cached', elapsedMs: 0, frames: cached.frames ?? 0 }
                 notes.push(`OCR: reused ${cached.cues.length} cached line(s)`)
@@ -1840,18 +2252,23 @@ function transcriptTool(ctx, cfg) {
                   durationSec: meta.durationSec,
                   outDir,
                   route,
-                  signal: exec?.signal,
+                  range: windowRange,
+                  signal: runSignal,
                   log: (line) => updateRun(progress, 'ocr', { detail: line }),
                 })
                 if (ocr.cues.length) {
-                  await writeOcrTranscript(outDir, ocr.cues, { engine: ocr.engine, createdAt: new Date().toISOString() })
+                  await writeOcrTranscript(outDir, ocr.cues, { engine: ocr.engine, createdAt: new Date().toISOString(), range: windowRange }, windowRange, ocrVariant)
                   notes.push(`OCR: ${ocr.cues.length} line(s) via ${ocr.engine} in ${(ocr.elapsedMs / 1000).toFixed(1)}s`)
                 } else if (ocr.note) {
                   notes.push(`OCR: ${ocr.note}`)
                 }
               }
             } catch (error) {
-              notes.push(`OCR failed: ${error.message}`)
+              const isTimeout = error?.code === 'E_TIMEOUT' || error?.code === 'E_TRANSCRIPT_TIMEOUT' || budgetExpired()
+              if (isTimeout) timedOut = true
+              ocrError = isTimeout ? (error?.code === 'E_TRANSCRIPT_TIMEOUT' ? error : timeoutError()) : error
+              const ready = await ocrReadiness(cfg, null).catch(() => null)
+              notes.push(`OCR failed (${ocrError.code ?? 'E_OCR'}: ${ocrError.message}). ${ready?.note ?? ''}`.trim())
             }
           }
         }
@@ -1865,12 +2282,40 @@ function transcriptTool(ctx, cfg) {
         if (asr?.cues?.length) pools.push({ source: asr.engineId === 'sensevoice' ? 'asr:sensevoice' : `asr:whisper-${asr.model}`, quality: 'asr', cues: asr.cues })
         if (ocr?.cues?.length) pools.push({ source: `ocr:${ocr.engine}`, quality: 'ocr', cues: dedupeOcrCues(ocr.cues) })
         const forced = mode === 'ocr' ? 'ocr' : mode === 'asr' ? 'asr' : null
-        const ordered = forced ? [...pools].sort((a, b) => Number(b.quality === forced) - Number(a.quality === forced)) : pools
+        // An explicit mode is a channel request: only that channel may answer.
+        // Sorting alone still let an official subtitle (or the other channel)
+        // win when the requested one produced nothing.
+        const ordered = forced ? pools.filter((pool) => pool.quality === forced) : pools
         const chosen = ordered[0] ?? null
+        if (forced && !chosen) {
+          notes.push(
+            `mode="${mode}" was requested but produced no text: no ${forced === 'ocr' ? 'OCR' : 'ASR'} lines were read` +
+              (pools.length ? ` (other channels did find text, but an explicit mode does not fall back to them)` : '') +
+              '. See the notes above for why, or use mode="auto" to accept any channel.',
+          )
+        }
         const inRange = chosen
           ? chosen.cues.filter((cue) => Number(cue.from) >= start - 0.2 && Number(cue.from) <= end + 0.2)
           : []
-        const transcriptText = inRange.length ? renderTranscriptText(inRange, { maxChars }) : ''
+        // Machine text is presented with its own caveat: a transcript that
+        // looks authoritative but silently drops numbers is worse than one
+        // that says "not proofread, check these lines".
+        const chosenEngine = !chosen
+          ? null
+          : chosen.quality === 'official'
+            ? null
+            : chosen.source.startsWith('asr:sensevoice')
+              ? { engineId: 'sensevoice', model: 'sensevoice' }
+              : chosen.quality === 'asr'
+                ? { engineId: 'whisper', model: asr?.model ?? null }
+                : { engineId: chosen.source.split(':')[0] || 'ocr', model: ocr?.engine ?? null }
+        const assessed = chosenEngine && inRange.length
+          ? assessTranscript(inRange, chosenEngine)
+          : { cues: inRange, summary: null }
+        const qualityHeader = assessed.summary ? renderQualityHeader(assessed.summary) : ''
+        const transcriptText = inRange.length
+          ? `${qualityHeader ? `${qualityHeader}\n\n` : ''}${renderTranscriptText(assessed.cues, { maxChars })}`
+          : ''
         // SRT/VTT sidecars from the chosen pool's FULL cue list (not the
         // requested range): a player or another agent wants the whole file,
         // and the range filter stays a presentation concern.
@@ -1879,22 +2324,35 @@ function transcriptTool(ctx, cfg) {
           try {
             const transcriptDir = join(outDir, 'transcript')
             await mkdir(transcriptDir, { recursive: true })
-            const srtPath = join(transcriptDir, 'transcript.srt')
-            const vttPath = join(transcriptDir, 'transcript.vtt')
+            // A range-scoped ASR/OCR run only decoded that window: name its
+            // sidecars for the window instead of overwriting whole-video files.
+            const suffix = windowRange ? `-${transcriptRangeKey(windowRange)}` : ''
+            const srtPath = join(transcriptDir, `transcript${suffix}.srt`)
+            const vttPath = join(transcriptDir, `transcript${suffix}.vtt`)
             await writeFile(srtPath, renderSrt(chosen.cues), 'utf8')
             await writeFile(vttPath, renderVtt(chosen.cues), 'utf8')
-            sidecars = { srt: srtPath, vtt: vttPath, cues: chosen.cues.length }
+            sidecars = { srt: srtPath, vtt: vttPath, cues: chosen.cues.length, scoped: Boolean(windowRange) }
             notes.push(`subtitle files: ${srtPath} + ${vttPath}`)
           } catch (error) {
             notes.push(`sidecar export failed: ${error.message}`)
           }
         }
+        let failure = null
         if (!chosen) {
-          notes.push(
-            mode === 'auto' && official.length === 0
-              ? 'no text channel produced output: try mode="both", a different model, or video_frames for visual evidence'
-              : 'no text was recovered from this video',
-          )
+          const underlying = ocrError || asrError || null
+          const code = underlying?.code && underlying.code !== 'E_ABORTED'
+            ? underlying.code
+            : mode === 'ocr' ? 'E_OCR_EMPTY' : mode === 'asr' ? 'E_ASR_EMPTY' : official.length ? 'E_TEXT_EMPTY' : 'E_NO_TEXT'
+          const message =
+            underlying?.code === 'E_TRANSCRIPT_TIMEOUT'
+              ? `transcription exceeded timeout_ms=${timeoutMs} (${(timeoutMs / 1000).toFixed(0)}s); see notes for channel progress, raise timeout_ms, narrow start/end, or use mode="ocr" for burned-in subtitles`
+              : mode === 'auto' && official.length === 0
+                ? 'no text channel produced usable cues (ASR and OCR both came back empty or unavailable); see notes for each channel, try a different model/engine, or use video_frames for visual evidence'
+                : `mode=${mode} recovered no text; see notes for the channel diagnosis`
+          failure = { code, message, hint: underlying?.message ?? null, notes: notes.filter((line) => /ASR|OCR|disabled|audio|timeout/i.test(line)) }
+          notes.push(message)
+        } else if (inRange.length === 0) {
+          notes.push(`text was recovered (${chosen.cues.length} cue(s)) but none overlap the requested ${formatClock(start)}–${formatClock(end)} range`)
         }
         const value = baseValue(meta, {
           notes,
@@ -1914,17 +2372,29 @@ function transcriptTool(ctx, cfg) {
             quality: chosen?.quality ?? null,
             cueCount: inRange.length,
             transcriptText,
+            transcriptQuality: assessed.summary,
             transcriptPath: asr?.jsonPath ?? null,
             sidecars,
             mediaFile,
+            timeoutMs,
+            timedOut,
+            error: failure,
             progress: { runId: progress.runId, stages: progress.stages ?? [], elapsedMs: Date.now() - progress.startedAt },
           },
         })
-        finishRun(progress, { ok: true, artifactsDir: meta.artifactsDir ?? null })
+        await maybeAutoPrune(cfg, meta, notes)
+        value.notes = dedupeNotes(meta.notes, notes)
+        finishRun(progress, {
+          ok: Boolean(chosen),
+          artifactsDir: meta.artifactsDir ?? null,
+          error: failure ? new Error(`${failure.code}: ${failure.message}`) : undefined,
+        })
         return value
       } catch (error) {
         finishRun(progress, { ok: false, error })
         throw error
+      } finally {
+        if (timeoutTimer) clearTimeout(timeoutTimer)
       }
     },
   }
@@ -1938,7 +2408,7 @@ function clipTool(ctx, cfg) {
     parameters: {
       type: 'object',
       properties: {
-        source: { type: 'string', description: 'Bilibili or YouTube page URL, a direct video media URL, or a local video file path.' },
+        source: { type: 'string', description: SOURCE_DESC },
         start: { type: 'number', description: 'Start second (inclusive).' },
         end: { type: 'number', description: 'End second (exclusive).' },
         mode: { type: 'string', enum: ['copy', 'reencode'], description: 'copy (default) stream-copies; reencode always works but is slower.' },
@@ -1949,8 +2419,7 @@ function clipTool(ctx, cfg) {
     output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [text(jsonText(value))] },
     timeoutMs: 30 * 60_000,
     async execute(args, exec) {
-      const source = String(args?.source ?? '').trim()
-      if (!source) throw new Error('source is required')
+      const source = requireSource(args)
       const start = Number(args?.start)
       const end = Number(args?.end)
       if (!Number.isFinite(start) || start < 0) throw new Error('start must be a non-negative number of seconds')
@@ -2030,12 +2499,13 @@ function cacheTool(ctx, cfg) {
   return {
     name: 'video_cache',
     description:
-      'Inspect or prune the workspace artifact cache used by dsh-video-read (<workspace>/.video-read). status lists every source directory with its byte size and staleness; prune deletes directories older than ttl_days (default from config cacheTtlDays, 14 days) and reports the freed bytes; dry_run previews without deleting. Only directories under the workspace .video-read root are ever touched.',
+      'Inspect or prune the workspace artifact cache used by dsh-video-read (<workspace>/.video-read). status lists every source directory with its byte size, staleness and whether the cache is over its max_bytes capacity; prune deletes directories older than ttl_days (default from config cacheTtlDays, 14 days) and then, if max_bytes is set and the cache is still over it, the least-recently-used directories until it fits; dry_run previews without deleting. Only directories under the workspace .video-read root are ever touched. The cache also self-cleans after every read (TTL + capacity).',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['status', 'prune'], description: 'status (default) lists the cache; prune removes stale entries.' },
         ttl_days: { type: 'number', minimum: 0.01, description: 'Override the staleness window in days (default from config cacheTtlDays, 14 days). Must be positive.' },
+        max_bytes: { type: 'number', minimum: 0, description: 'Capacity cap in bytes (0 disables the capacity rule). Default from config cacheMaxBytes.' },
         dry_run: { type: 'boolean', description: 'For prune: preview without deleting (default true). Must be explicitly false to delete.' },
       },
       additionalProperties: false,
@@ -2047,14 +2517,78 @@ function cacheTool(ctx, cfg) {
       const action = args?.action === 'prune' ? 'prune' : 'status'
       const ttlDays = args?.ttl_days === undefined ? Number(cfg.cacheTtlDays) || 14 : Number(args.ttl_days)
       if (!Number.isFinite(ttlDays) || ttlDays <= 0) throw new Error('ttl_days must be a positive number of days')
+      const maxBytes = args?.max_bytes === undefined ? Number(cfg.cacheMaxBytes) || 0 : Math.max(0, Number(args.max_bytes) || 0)
       if (action === 'prune') {
         const dryRun = args?.dry_run !== false
-        const pruned = await pruneCache(rootDir, { ttlDays, dryRun })
+        const pruned = await pruneCache(rootDir, { ttlDays, maxBytes, dryRun })
         if (!dryRun) invalidateWorkspaceCacheMemo()
         return { ok: true, action, dryRun, ...pruned }
       }
-      const status = await cacheStatus(rootDir, { ttlDays })
+      const status = await cacheStatus(rootDir, { ttlDays, maxBytes })
       return { ok: true, action, ...status }
+    },
+  }
+}
+
+/**
+ * Read back the run record the Web panel polls: phase, error code and the
+ * step-by-step log. Long ASR/OCR jobs and timeouts were previously opaque once
+ * the tool call returned/aborted; this is the text fallback for the model.
+ */
+function runStatusTool(ctx, cfg) {
+  return {
+    name: 'video_run_status',
+    description:
+      'Inspect the latest video-read run or provide a run_id for its retained log tail: current phase, frames done, error code/message and step-by-step run log. Only the latest run has a progress snapshot; older run IDs return a log tail only, not historical progress state. Local artifact/cache paths are intentionally omitted. Call this after a timeout, an aborted/empty ASR or OCR result, or while a long transcription is still running.',
+    parameters: {
+      type: 'object',
+      properties: {
+        run_id: { type: 'string', description: 'Optional run id (e.g. from a video_transcript progress.runId). Omit to inspect the most recent run.' },
+        max_chars: { type: 'integer', minimum: 500, maximum: 20000, description: 'Log tail cap (default 4000).' },
+      },
+      additionalProperties: false,
+    },
+    output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [text(jsonText(value))] },
+    timeoutMs: 30_000,
+    async execute(args) {
+      const maxChars = Math.max(500, Math.min(20_000, Number(args?.max_chars) || 4_000))
+      const requested = String(args?.run_id ?? '').trim()
+      if (requested && !/^run-[a-zA-Z0-9_-]{1,96}$/.test(requested)) {
+        return { ok: false, runId: null, run: null, log: null, error: { code: 'E_INVALID_RUN_ID', message: 'run_id has an invalid format' } }
+      }
+      const snapshot = requested ? null : readLatestRun(cfg)
+      const runId = requested || String(snapshot?.runId ?? '').trim()
+      const log = runId ? readRunLog(cfg, runId, maxChars) : null
+      if (!runId) {
+        return { ok: false, runId: null, run: null, log: null, error: { code: 'E_NO_RUN', message: 'no video-read run has been recorded yet' } }
+      }
+      return {
+        ok: Boolean(snapshot || log),
+        runId,
+        diagnostics: snapshot?.diagnostics ?? null,
+        run: snapshot && snapshot.runId === runId ? {
+          runId: snapshot.runId,
+          source: snapshot.source,
+          title: snapshot.title,
+          mode: snapshot.mode,
+          maxFrames: snapshot.maxFrames,
+          phase: snapshot.phase,
+          detail: snapshot.detail,
+          bytes: snapshot.bytes,
+          totalBytes: snapshot.totalBytes,
+          frames: snapshot.frames,
+          startedAt: snapshot.startedAt,
+          finishedAt: snapshot.finishedAt,
+          done: snapshot.done,
+          outcome: snapshot.outcome,
+          error: snapshot.error,
+          errorCode: snapshot.errorCode,
+          diagnostics: snapshot.diagnostics,
+          updatedAt: snapshot.updatedAt,
+        } : null,
+        log,
+        note: runStatusNote(snapshot, Boolean(requested)),
+      }
     },
   }
 }
@@ -2075,9 +2609,10 @@ export function apply(ctx, config = {}) {
   // the web carrier may be a different fiber that cannot access `llm`.
   let llmRuntime = null
   try { llmRuntime = ctx.get('llm') ?? ctx.llm ?? null } catch {}
+  let reapplySurface = null
   const mountPanelRoutes = (hostCtx) => {
     try {
-      mountPanel({ ctx: hostCtx, cfg, version: '0.8.0', llm: llmRuntime })
+      mountPanel({ ctx: hostCtx, cfg, version: '0.9.0', llm: llmRuntime, onSurfaceChange: () => reapplySurface?.() })
     } catch {}
   }
   try {
@@ -2085,25 +2620,42 @@ export function apply(ctx, config = {}) {
     else mountPanelRoutes(ctx)
   } catch {}
   ctx.effect(() => {
-    const disposers = [
-      ctx.tools.register(probeTool(ctx, cfg)),
-      ctx.tools.register(framesTool(ctx, cfg)),
-      ctx.tools.register(readTool(ctx, cfg)),
-      ctx.tools.register(digestTool(ctx, cfg)),
-      ctx.tools.register(transcriptTool(ctx, cfg)),
-      ctx.tools.register(clipTool(ctx, cfg)),
-      ctx.tools.register(askTool(ctx, cfg)),
-      ctx.tools.register(scenesTool(ctx, cfg)),
-      ctx.tools.register(shotsTool(ctx, cfg)),
-      ctx.tools.register(storyboardTool(ctx, cfg)),
-      ctx.tools.register(cacheTool(ctx, cfg)),
-    ]
+    // Reader surface (default): read, probe and cache plus run_status for
+    // explicit diagnostics when text processing degrades or a call times out.
+    // Other power tools stay available with toolSurface="full". The
+    // registration is a function so settings can rebuild it on save.
+    let disposers = []
+    const registerSurface = () => {
+      for (const dispose of disposers) {
+        try {
+          dispose()
+        } catch {}
+      }
+      disposers = []
+      const tools = [readTool(ctx, cfg), probeTool(ctx, cfg), cacheTool(ctx, cfg), runStatusTool(ctx, cfg)]
+      if (cfg.toolSurface === 'full') {
+        tools.push(
+          framesTool(ctx, cfg),
+          digestTool(ctx, cfg),
+          transcriptTool(ctx, cfg),
+          clipTool(ctx, cfg),
+          askTool(ctx, cfg),
+          shotsTool(ctx, cfg),
+          storyboardTool(ctx, cfg),
+          runStatusTool(ctx, cfg),
+        )
+      }
+      disposers = tools.map((tool) => ctx.tools.register(tool))
+    }
+    registerSurface()
+    reapplySurface = registerSurface
     return () => {
       for (const dispose of disposers) {
         try {
           dispose()
         } catch {}
       }
+      reapplySurface = null
     }
   })
 }

@@ -8,17 +8,19 @@ import { dedupeOcrCues, ocrSampleTimes, parseOcrReply, subtitleCropFilter } from
 import { versionScore } from '../lib/ffmpeg.js'
 import { assertShotCdnUrl, pickShotIndices, spriteStripName, assertJpegStrip } from '../lib/shots.js'
 import { parseYtdlpJson, ytdlpCandidates } from '../lib/youtube.js'
-import { planSampleTimes } from '../lib/frames.js'
+import { computeCoverage, planSampleTimes } from '../lib/frames.js'
 import { buildStoryboard } from '../lib/storyboard.js'
 import { planGridCells } from '../lib/grid.js'
-import { cacheStatus, pruneCache } from '../lib/cache.js'
+import { autoPruneCache, cacheStatus, pruneCache } from '../lib/cache.js'
+import { assessTranscript, renderQualityHeader, verifyReasons } from '../lib/confidence.js'
 import { editableConfig, mountPanel, sanitizeConfigPatch } from '../lib/panel.js'
 import { assertPublicHttpUrl, assertPublicUrlResolvesPublicly, directMediaExtension, isPrivateAddress, prepareArtifactsBase } from '../lib/sources.js'
 import { assertBilibiliCdnUrl } from '../lib/bilibili.js'
 import { fetchWithDeadline } from '../lib/net.js'
 import { parseBlackIntervals } from '../lib/edges.js'
+import { finishRun, progressPath, readLatestRun, readRunLog, runLogPath, runStatusNote, safeSourceLabel, startRun, updateRun } from '../lib/progress.js'
 import { createServer } from 'node:http'
-import { mkdtemp, mkdir, stat, writeFile, utimes, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readdir, stat, writeFile, utimes, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -31,6 +33,61 @@ function check(name, ok, detail = '') {
   } else {
     fail += 1
     console.log(`FAIL ${name} ${detail}`)
+  }
+}
+
+// ---- Progress visibility, persistence failures and privacy ---------------
+{
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-video-progress-'))
+  const cfg = { cacheDir: tmp }
+  try {
+    const safe = safeSourceLabel('https://cdn.example/private/video.mp4?token=SECRET#frag')
+    const bvid = safeSourceLabel('https://www.bilibili.com/video/BV1xx411c7mD?spm_id_from=SECRET')
+    const local = safeSourceLabel('C:\\Users\\Alice\\Private\\lesson.mp4')
+    check('progress source redacts signed URL paths/query and local directories', safe === 'https://cdn.example' && bvid === 'https://www.bilibili.com/video/BV1xx411c7mD' && local === 'local file', `${safe} | ${bvid} | ${local}`)
+    check('progress source rejects suffix paths and malformed public IDs', safeSourceLabel('https://www.youtube.com/watch/evil?v=abcdefghijk') === 'https://www.youtube.com' && safeSourceLabel('https://youtu.be/abcdefghijk/extra') === 'https://youtu.be' && safeSourceLabel('https://www.youtube.com/watch?v=short') === 'https://www.youtube.com')
+
+    const run = startRun({ cfg, source: 'https://cdn.example/private/video.mp4?token=SECRET', mode: 'probe' })
+    finishRun(run, { ok: true, partial: true })
+    const latest = readLatestRun(cfg)
+    check('progress records a visible partial outcome', latest?.done === true && latest?.phase === 'partial' && latest?.outcome === 'partial', JSON.stringify(latest))
+    check('progress disk record omits source credential and private path', !JSON.stringify(latest).includes('SECRET') && !JSON.stringify(latest).includes('/private/video.mp4'), JSON.stringify(latest))
+    check('partial run status note names persisted fields, not nonexistent reader state', /run\.outcome/.test(runStatusNote(latest)) && /diagnostics\.warnings/.test(runStatusNote(latest)) && !/run\.reader/.test(runStatusNote(latest)), runStatusNote(latest))
+    check('run status notes distinguish live, finished and missing runs', runStatusNote({ done: false }) === 'the latest run is still in progress; phases update while it works' && runStatusNote({ done: true, phase: 'done' }) === 'the latest run finished' && /persisted log tail/.test(runStatusNote(null, true)))
+
+    const failedRoot = join(tmp, 'not-a-directory')
+    await writeFile(failedRoot, 'file blocks mkdir')
+    const failed = startRun({ cfg: { cacheDir: failedRoot }, source: 'https://example.test/video' })
+    const diagnostics = finishRun(failed, { ok: true })
+    check('progress and run-log write failures are returned, not swallowed', diagnostics.progressPersisted === false && diagnostics.logPersisted === false && diagnostics.warnings.length >= 2, JSON.stringify(diagnostics))
+    check('failed persistence remains visible in memory status', readLatestRun({ cacheDir: failedRoot })?.diagnostics?.warnings?.length >= 2, JSON.stringify(readLatestRun({ cacheDir: failedRoot })?.diagnostics))
+
+    const logRun = startRun({ cfg, source: 'https://example.com/watch?v=public-id&token=SECRET' })
+    updateRun(logRun, 'download', { detail: 'fetch \\\\server\\Private Share\\secret.mp4 and https://cdn.example/private/path?token=SECRET' })
+    finishRun(logRun, { ok: false, error: Object.assign(new Error('download failed at https://cdn.example/secret/path?key=SECRET'), { code: 'E_DOWNLOAD' }) })
+    const log = readRunLog(cfg, logRun.runId)
+    check('run log redacts signed URL credentials and private path', !log.includes('SECRET') && !log.includes('/secret/path'), log)
+    const safeRun = readLatestRun(cfg)
+    check('run error snapshot redacts signed URL credentials and local paths', !JSON.stringify(safeRun).includes('SECRET') && !JSON.stringify(safeRun).includes('Private Share'), JSON.stringify(safeRun))
+    check('progress detail and returned stages redact URL and UNC credentials', !JSON.stringify(safeRun).includes('cdn.example/private') && !JSON.stringify(logRun.stages).includes('cdn.example/private') && !JSON.stringify(logRun.stages).includes('Private Share'), JSON.stringify({ detail: safeRun?.detail, stages: logRun.stages }))
+    check('run-log IDs reject traversal and malformed prefixes', runLogPath(cfg, '../outside') === null && runLogPath(cfg, 'other-run-id') === null && runLogPath(cfg, logRun.runId) === join(tmp, 'logs', `${logRun.runId}.log`), String(runLogPath(cfg, '../outside')))
+    const boundedRun = startRun({ cfg, source: 'https://example.com/long-log' })
+    for (let i = 0; i < 180; i += 1) updateRun(boundedRun, 'asr', { detail: `long-log-entry-${i} ${'x'.repeat(1800)}` })
+    finishRun(boundedRun, { ok: true })
+    const boundedInfo = await stat(runLogPath(cfg, boundedRun.runId))
+    const boundedTail = readRunLog(cfg, boundedRun.runId, 500)
+    check('one run log stays within 256 KiB and returns a bounded tail', boundedInfo.size <= 256 * 1024 && boundedTail.length <= 600 && boundedTail.includes('DONE frames='), `${boundedInfo.size} bytes/${boundedTail.length} chars`)
+    for (let i = 0; i < 34; i += 1) {
+      const retainedRun = startRun({ cfg, source: `https://example.com/retention-${i}` })
+      finishRun(retainedRun, { ok: true })
+    }
+    const retainedNames = await readdir(join(tmp, 'logs'))
+    check('run-log retention prunes old logs and keeps count at or below 30', retainedNames.filter((name) => name.endsWith('.log')).length <= 30, `${retainedNames.length} entries`)
+    const hostileCodeRun = startRun({ cfg, source: 'https://example.com/video' })
+    finishRun(hostileCodeRun, { ok: false, error: Object.assign(new Error('failed'), { code: 'E_BAD_SECRET\\\\host\\token' }) })
+    check('run snapshot does not persist path-like custom error codes', readLatestRun(cfg)?.errorCode === null, JSON.stringify(readLatestRun(cfg)?.errorCode))
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
   }
 }
 
@@ -99,7 +156,17 @@ const parsed = parseYtdlpJson(JSON.stringify({ id: 'abc123', title: 'Demo', dura
 check('ytdlp title', parsed.title === 'Demo', parsed.title)
 check('ytdlp id', parsed.id === 'abc123', parsed.id)
 check('ytdlp duration', Math.abs(parsed.duration - 12.5) < 1e-9, parsed.duration)
-check('ytdlp candidates', ytdlpCandidates({}).includes('yt-dlp.exe'), JSON.stringify(ytdlpCandidates({})))
+// Bare names are never spawned: a yt-dlp.exe dropped into the workspace could
+// otherwise be picked up through the implicit cwd entry on PATH. PATH hits are
+// resolved explicitly (cwd excluded) and come back as absolute paths.
+const ytCandidates = ytdlpCandidates({})
+check(
+  'ytdlp candidates',
+  ytdlpCandidates({ ytdlpPath: 'C:\\y.exe' })[0] === 'C:\\y.exe' &&
+    ytCandidates.every((candidate) => /[\\/]/.test(candidate)) &&
+    !ytCandidates.includes('yt-dlp.exe'),
+  JSON.stringify(ytCandidates),
+)
 
 // 6. even sampling at the video end
 const plan = planSampleTimes({ durationSec: 60, start: 0, end: 60, mode: 'even', fps: 1, maxFrames: 2 })
@@ -536,6 +603,96 @@ try {
   check('removeWhisperRuntime wipes the binary and VAD but keeps whisper models', runtime.freed === 3072 && binGone && vadGone && smallKept, JSON.stringify({ runtime, binGone, vadGone, smallKept }))
 } finally {
   await rm(removeTmp, { recursive: true, force: true })
+}
+
+// ---- 0.9.0 reader transparency: token confidence, heuristic flags, coverage ----
+{
+  const full = parseWhisperJson(JSON.stringify({
+    transcription: [{
+      offsets: { from: 1000, to: 3000 },
+      text: ' 某985 招生',
+      tokens: [
+        { text: '[_BEG_]', p: 0.99 },
+        { text: '某', p: 0.9 },
+        { text: '985', p: 0.4 },
+        { text: '，', p: 0.99 },
+        { text: '招生', p: 0.8 },
+      ],
+    }],
+  }))
+  check('whisper full json carries per-cue token confidence', Math.abs(full[0].confidence - 0.7) < 0.001, `confidence=${full[0].confidence}`)
+  const args = buildWhisperArgs({ modelPath: 'm.bin', audioPath: 'a.wav', prefix: 'p' })
+  check('whisper requests full json (-ojf) for token probabilities', args.includes('-ojf') && !args.includes('-oj'), JSON.stringify(args))
+  const mergedConf = mergeCues([
+    { from: 0, to: 1, text: '你好世界', confidence: 0.9 },
+    { from: 1.1, to: 2, text: '今天', confidence: 0.5 },
+  ])
+  check('mergeCues keeps a length-weighted confidence', mergedConf.length === 1 && Math.abs(mergedConf[0].confidence - ((0.9 * 4 + 0.5 * 2) / 6)) < 0.002, JSON.stringify(mergedConf))
+
+  const sense = assessTranscript([
+    { from: 0, to: 2, text: '他考上了某985大学' },
+    { from: 3, to: 5, text: '这是AI时代的选择' },
+    { from: 6, to: 8, text: '眼高手底的人很多' },
+  ], { engineId: 'sensevoice', model: 'sensevoice' })
+  check('sensevoice transcript is marked heuristic and unproofread', sense.summary.confidenceLevel === 'heuristic' && sense.summary.unproofread === true)
+  check('sensevoice flags digit/latin/proper-noun cues for review', sense.summary.counts.verify === 2 && sense.cues[0].verify.includes('数字') && sense.cues[1].verify.includes('英文/缩写'), JSON.stringify(sense.summary.verify))
+  const header = renderQualityHeader(sense.summary)
+  check('quality header says not proofread and lists lines to verify', /不输出置信度/.test(header) && /建议核对/.test(header) && /某985/.test(header), header)
+  check('plain sentence has no verify reason', verifyReasons('今天天气很好').length === 0)
+
+  const whisper = assessTranscript([
+    { from: 0, to: 2, text: '今天天气很好', confidence: 0.92 },
+    { from: 2, to: 4, text: '这个数字是 985', confidence: 0.31 },
+  ], { engineId: 'whisper', model: 'small' })
+  check('whisper summary uses token probabilities and low-confidence list', whisper.summary.confidenceLevel === 'token-probability' && whisper.summary.counts.lowConfidence === 1 && whisper.summary.meanConfidence === 0.615, JSON.stringify(whisper.summary))
+  check('whisper quality header reports mean confidence', /平均词置信度 0.615/.test(renderQualityHeader(whisper.summary)))
+
+  const sparse = computeCoverage({ times: [30, 120, 300, 600, 900], spanStart: 0, spanEnd: 1020 })
+  check('sparse frame sample is labelled a spot check', sparse.sparse === true && sparse.level === 'sparse' && /spot check/.test(sparse.warning), JSON.stringify(sparse))
+  check('coverage counts edge gaps (head 30s, tail 120s)', sparse.maxGapSec === 300 && sparse.avgGapSec === 204, JSON.stringify(sparse))
+  const defaultThresholdSample = computeCoverage({ times: Array.from({ length: 20 }, (_, i) => i * 60.7), spanStart: 0, spanEnd: 19 * 60 + 14.6 })
+  check('default reader coverage threshold flags a full-span 19m14s 20-frame sample as a sparse spot check', defaultThresholdSample.level === 'sparse' && defaultThresholdSample.coversFullSpan === true && defaultThresholdSample.maxGapSec >= 60 && /sparse spot check/i.test(defaultThresholdSample.warning) && /not continuous or complete content coverage/i.test(defaultThresholdSample.warning), JSON.stringify(defaultThresholdSample))
+  const dense = computeCoverage({ times: [0, 2, 4, 6, 8, 10], spanStart: 0, spanEnd: 10 })
+  check('dense frame sample is adequate', dense.sparse === false && dense.level === 'adequate' && dense.warning === null)
+  const empty = computeCoverage({ times: [], spanStart: 0, spanEnd: 100 })
+  check('empty coverage reports none', empty.level === 'none' && /no frame/.test(empty.warning))
+}
+
+// ---- 0.9.0 cache capacity rule ----
+{
+  const tmp = await mkdtemp(join(tmpdir(), 'dsh-video-cache-'))
+  try {
+    const root = join(tmp, '.video-read')
+    const mk = async (name, bytes, ageDays) => {
+      await mkdir(join(root, name), { recursive: true })
+      await writeFile(join(root, name, 'source.mp4'), Buffer.alloc(bytes))
+      const when = new Date(Date.now() - ageDays * 24 * 3600 * 1000)
+      await utimes(join(root, name, 'source.mp4'), when, when)
+      await utimes(join(root, name), when, when)
+    }
+    await mk('oldest', 400, 10)
+    await mk('middle', 400, 5)
+    await mk('newest', 400, 1)
+    const status = await cacheStatus(root, { ttlDays: 14, maxBytes: 1000 })
+    check('cacheStatus reports capacity overrun', status.totalBytes === 1200 && status.overCapacity === true && status.maxBytes === 1000, JSON.stringify({ total: status.totalBytes, over: status.overCapacity }))
+    const dry = await pruneCache(root, { ttlDays: 14, maxBytes: 1000, dryRun: true })
+    check('dry-run capacity prune plans the oldest directory only', dry.removedBySize === 1 && dry.removed[0].name === 'oldest' && dry.removedBytes === 400, JSON.stringify(dry))
+    const pruned = await pruneCache(root, { ttlDays: 14, maxBytes: 1000, protect: ['newest'] })
+    let oldestGone = false
+    let middleKept = false
+    try { await stat(join(root, 'oldest')); oldestGone = false } catch { oldestGone = true }
+    try { middleKept = (await stat(join(root, 'middle'))).isDirectory() } catch {}
+    check('capacity prune removes the least-recently-used and keeps the rest', oldestGone && middleKept && pruned.removedBySize === 1 && pruned.remainingBytes === 800, JSON.stringify(pruned))
+    const protectedRun = await autoPruneCache(root, { ttlDays: 0, maxBytes: 400, protect: ['newest'] })
+    check('autoPruneCache protects the active directory', protectedRun.removedCount === 1 && protectedRun.removed[0].name === 'middle', JSON.stringify(protectedRun))
+    let newestKept = false
+    try { newestKept = (await stat(join(root, 'newest'))).isDirectory() } catch {}
+    check('active directory survives capacity auto-prune', newestKept)
+    const noop = await autoPruneCache(root, { ttlDays: 0, maxBytes: 0 })
+    check('autoPruneCache is a no-op when both rules are off', noop === null)
+  } finally {
+    await rm(tmp, { recursive: true, force: true })
+  }
 }
 
 console.log(`

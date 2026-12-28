@@ -284,10 +284,18 @@ async function main() {
   check('grid: contact sheet built', Boolean(grid.path) && grid.cells === even.length, `${grid.cols}x${grid.rows}`)
   check('grid: timestamps burned into cells', grid.labelsBurned === true, `labeled=${grid.labels}/${grid.cells}`)
 
+  // Default surface stays small, but run_status is always available so the
+  // reader's timeout/degraded-result advice never points at a hidden tool.
+  const readerCtx = fakeCtx({ modalities: ['text', 'image'] })
+  apply(readerCtx.ctx, { cookieFile: '' })
+  const readerNames = [...readerCtx.tools.keys()].sort().join(',')
+  check('default surface registers reader tools plus run status', readerNames === 'video_cache,video_probe,video_read,video_run_status', readerNames)
+
   const imageCtx = fakeCtx({ modalities: ['text', 'image'] })
-  apply(imageCtx.ctx, { cookieFile: '' })
-  const expectedTools = ['video_probe', 'video_frames', 'video_read', 'video_digest', 'video_ask', 'video_transcript', 'video_scenes', 'video_shots', 'video_storyboard', 'video_cache']
+  apply(imageCtx.ctx, { cookieFile: '', toolSurface: 'full' })
+  const expectedTools = ['video_probe', 'video_frames', 'video_read', 'video_digest', 'video_ask', 'video_transcript', 'video_shots', 'video_storyboard', 'video_cache', 'video_run_status', 'video_clip']
   check('tools registered', expectedTools.every((name) => imageCtx.tools.has(name)), [...imageCtx.tools.keys()].join(', '))
+  check('full surface has no duplicate video_scenes tool', !imageCtx.tools.has('video_scenes'), [...imageCtx.tools.keys()].length + ' tools')
 
   const exec = fakeExec(IMAGE_ROUTE)
 
@@ -328,7 +336,7 @@ async function main() {
     modalities: ['text', 'image'],
     visionText: '[{"t": 1.0, "text": "第一行硬字幕"}, {"t": 3.5, "text": "第二行硬字幕"}]',
   })
-  apply(ocrCtx.ctx, { cookieFile: '', ocrEngine: 'vision' })
+  apply(ocrCtx.ctx, { cookieFile: '', ocrEngine: 'vision', toolSurface: 'full' })
   const ocrTranscript = await ocrCtx.tools.get('video_transcript')
     .execute({ source: file, mode: 'ocr', force: true }, fakeExec(IMAGE_ROUTE))
   check('transcript ocr: engine reported', ocrTranscript.ocr?.engine === 'vision', JSON.stringify(ocrTranscript.ocr))
@@ -355,7 +363,7 @@ async function main() {
   // (apply() registers new tool closures; re-executing the old ones would run
   // the old config, which is exactly the trap the first draft fell into.)
   const budgetCtx = fakeCtx()
-  apply(budgetCtx.ctx, { clipMaxSeconds: 5 })
+  apply(budgetCtx.ctx, { clipMaxSeconds: 5, toolSurface: 'full' })
   const clipTooLong = await budgetCtx.tools
     .get('video_clip')
     .execute({ source: file, start: 0, end: 5000 }, exec)
@@ -369,16 +377,18 @@ async function main() {
   // --- transcript sidecars ------------------------------------------------
   const sidecarDir = join(WORKSPACE, '.video-read', 'sample-64756aec81')
   // Sidecars are written by video_transcript against the resolved artifacts
-  // dir; assert whichever transcript run produced one.
-  const anySidecar = imageCtx.tools.get('video_transcript')
+  // dir; assert whichever transcript run produced one. The OCR ctx carries the
+  // scripted vision model: an explicit mode="ocr" must never fall back to the
+  // sidecar file just because that file happens to exist.
+  const anySidecar = ocrCtx.tools.get('video_transcript')
   const sidecarRun = await anySidecar.execute({ source: file, mode: 'ocr', force: true }, fakeExec(IMAGE_ROUTE))
   check(
     'transcript: sidecars exported',
     Boolean(sidecarRun.sidecars?.srt) && Boolean(sidecarRun.sidecars?.vtt) && sidecarRun.sidecars.cues > 0,
     JSON.stringify(sidecarRun.sidecars),
   )
-  const srtContent = await readFile(sidecarRun.sidecars.srt, 'utf8')
-  const vttContent = await readFile(sidecarRun.sidecars.vtt, 'utf8')
+  const srtContent = sidecarRun.sidecars ? await readFile(sidecarRun.sidecars.srt, 'utf8') : ''
+  const vttContent = sidecarRun.sidecars ? await readFile(sidecarRun.sidecars.vtt, 'utf8') : ''
   check('transcript: srt sidecar is valid', srtContent.includes('-->') && /^\d+\n/m.test(srtContent), srtContent.slice(0, 60))
   check('transcript: vtt sidecar is valid', vttContent.startsWith('WEBVTT'), vttContent.slice(0, 30))
   const probeAfter = await probeDef.execute({ source: file }, exec)
@@ -390,6 +400,11 @@ async function main() {
   check('read local: 4 frames captured', read.frames.length === 4, String(read.frames.length))
   check('read local: attachments saved', read.frames.every((frame) => frame.attachment), read.frames.map((f) => Boolean(f.attachment)).join(','))
   check('read local: subtitles paired', read.frames.some((frame) => frame.subtitle), read.frames.map((f) => f.subtitle).join(' | '))
+  check('read local: reader exposes structured text-channel state', ['ok', 'subtitles', 'not-requested', 'empty', 'timed-out', 'failed', 'aborted', 'disabled', 'no-audio', 'skipped'].includes(read.reader?.status) && typeof read.reader?.partial === 'boolean' && Object.hasOwn(read.reader, 'error'), JSON.stringify(read.reader))
+  const runStatus = await imageCtx.tools.get('video_run_status').execute({}, exec)
+  check('run status returns run state without local artifact or log paths', runStatus.ok === true && runStatus.run?.runId && !JSON.stringify(runStatus).includes('artifactsDir') && !JSON.stringify(runStatus).includes('logPath') && !JSON.stringify(runStatus).includes('.video-read'), JSON.stringify(runStatus).slice(0, 300))
+  const badRunStatus = await imageCtx.tools.get('video_run_status').execute({ run_id: '../outside' }, exec)
+  check('run status rejects traversal run IDs', badRunStatus.ok === false && badRunStatus.error?.code === 'E_INVALID_RUN_ID', JSON.stringify(badRunStatus))
   const manifestRaw = JSON.parse(await readFile(read.manifestPath, 'utf8'))
   check('manifest: v2 with coverage/route/notes', manifestRaw.manifestVersion === 2 && Boolean(manifestRaw.coverage) && Boolean(manifestRaw.route) && Array.isArray(manifestRaw.notes), read.manifestPath)
   const blocks = readDef.output.render({}, read)

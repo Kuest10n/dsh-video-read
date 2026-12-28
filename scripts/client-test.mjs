@@ -215,6 +215,7 @@ try {
   check('panel polls the namespaced host route', fetchedPath === '/api/dsh-video-read/panel', fetchedPath)
   check('panel renders without guessing legacy theme tokens', !source.includes('--dsh-surface') && source.includes('--dsw-alias-bg-layer-1'))
   check('panel includes actionable onboarding', source.includes('三步开始') && source.includes('先看文本，再看画面'))
+  check('coverage setting defaults to 30s and warns that full-span is not continuous', /coverageMaxGapSec:\s*30/.test(source) && /最大间隔超过其两倍/.test(source) && /全片跨度不代表内容连续覆盖/.test(source), 'coverage helper/default mismatch')
   check('panel cleans through the dedicated cache route', source.includes('API + "/cache"') && source.includes('PRUNE_STALE'))
   check('config fields use block-scoped fieldSpec', source.includes('const fieldSpec') && !source.includes('var spec = byKey'))
   const select = rendered.find((node) => node.type === 'select' && node.props['aria-label'] === '视觉描述模型')

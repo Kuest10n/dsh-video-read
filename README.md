@@ -12,6 +12,13 @@
 
 **能力边界**：当前模型声明图片输入时才能直接看图；纯文本模型可使用字幕摘要/检索，并可通过独立视觉模型生成画面描述。没有字幕不代表插件能理解所有画面内容，此时请明确让 Agent 抽帧。插件不会绕过 DRM 或抖音风控。
 
+> **版本 0.9.0（Reader：一键读取 + 诚实证据 + 缓存治理）**：这一版回答“视频插件是给我看的，不是给我搭积木的”。
+> ① **工具面默认收口到 4 个入口**：`video_read`（一键阅读）、`video_probe`（廉价预览）、`video_cache`（磁盘）和 `video_run_status`（读取阶段、失败与降级诊断）；其余 7 个精细工具默认不注册，设置页 `toolSurface="full"` 即可全部恢复（保存后立即重新注册，无需重启），旧提示词不受影响。诊断入口常驻，确保 Agent 在超时或部分结果后能检查状态。重复的 `video_scenes` 已移除：`video_frames mode="scene"` 已完整覆盖场景检测。
+> ② **`video_read` 一键成品**：无官方字幕时自动转写（`transcribe="off"` 或 `readAutoTranscribe=false` 可关），按片长自动定帧数（约 1 帧/分钟，8–20 帧，`max_frames` 可覆盖），一次返回：抽取式章节时间轴（`reader.chapters`，每段首句，标注为“非摘要”）、带质量提示的转写/时间轴文本、每帧带字幕的图片、画面覆盖度统计；`fps` 不再默认 1。
+> ③ **转写透明化**：whisper.cpp 改用 `-ojf` 输出逐词概率，按行给出平均置信度并列出低置信片段；SenseVoice / OCR 不输出置信度，就明确写“机器转写、未经人工校对”，并列出含数字、英文/缩写、专有名词、百分比/单位的可疑行（`transcriptQuality.{confidenceLevel,unproofread,lowConfidence,verify}`）；`video_transcript` 与 `video_read` 的文本开头都有 `[转写质量]` / `[建议核对]` 提示。
+> ④ **画面覆盖度诚实化**：每次抽帧都附 `coverage`（帧数、时间跨度、平均/最大间隔、每分钟帧数、是否覆盖全片）；平均间隔超过 `coverageMaxGapSec`（默认 30 秒），或最大间隔超过阈值两倍，即标记 `level:"sparse"` 并明确“这是稀疏抽查，不是连续或完整内容覆盖，不要据此断言视频里没有某内容”。覆盖全片的时间跨度不等于看过片中每个时刻。超过 20 张附件预算时 `maxAttachImages` 默认 20 保证能看到的帧都附上。
+> ⑤ **缓存容量上限 + 自动清理**：`cacheMaxBytes`（默认 2 GiB，0 关闭）超限时先按 TTL 再按最久未使用删除源目录，当前正在读取的目录受保护；`video_cache` 的 `status` 返回 `totalBytes`/`maxBytes`/`overCapacity`，`prune` 支持 `max_bytes`；每次 `video_read`/`video_transcript` 结束时自动执行一次（`notes` 报告删了什么）。
+
 > **版本 0.8.0（UX 下拉化 + 共享 SenseVoice + 磁盘/轮询优化）**：这一版回答“选项太多记不住、模型重复下载占磁盘、面板轮询浪费”三个问题。
 > ① **ASR 引擎复用 dsh-voice-mode 的 SenseVoice**：新增 `lib/sensevoice.js`（sherpa-onnx-node 离线推理，直接读取 `%LOCALAPPDATA%\\dsh-voice-mode\\models\\csukuangfj\\` 的 SenseVoice 模型，**零额外磁盘、自带标点与逆文本正则**，长音频按能量门控切 ≤28s 分片）。`asrEngine` 支持 `auto`（默认：优先 SenseVoice，模型或 sherpa 缺失时自动回退 whisper.cpp）/ `sensevoice` / `whisper`；`asrTranslate=true` 或请求不支持的语言时自动走 whisper。转录缓存 `transcript.json` 记录 `engineId`，同一视频换引擎才会重跑，自动模式始终复用已有缓存。
 > ② **设置页全面下拉化**：`asrEngine`、`asrModel`、`asrLanguage`（含粤语 yue）、`ocrEngine`、`bilibiliQuality` 全部从自由文本改为带说明的下拉框；`asrModel` 下拉实时显示每档“已安装 / 未安装+体积，首次使用时下载”，默认项为“自动检测（优先已安装的最大档位，推荐）”；`ocrEngine` 默认 `auto`（本机 tesseract 优先，缺失回退视觉模型）。任何非法值不再可能手填。
@@ -27,7 +34,7 @@
 >
 > **版本 0.6.0（文本通道 + 诚实状态）**：这一版回答“视频没有字幕时怎么办”和“结构化字段为什么说谎”。
 > ① **B 站匿名 WBI 修复**：匿名 `/x/web-interface/nav` 返回 `code=-101` 但响应体仍带 `wbi_img`，旧代码在读取前就抛错，导致无 Cookie 时字幕/取流 100% 失败。现在仅对 nav 豁免 -101，并保留“WBI 签名失败 → 非签名 playurl”回退，实测匿名可解析 DASH 流。
-> ② **新增 `video_transcript`**：本地 **whisper.cpp ASR**（六档模型 tiny/base/small/medium/large-v3-turbo/large-v3，可在设置页按需下载）+ **硬字幕 OCR**（视觉模型为默认引擎，本机 tesseract 可选加速）。有官方字幕时直接复用，没有时才转写；同一视频二次调用复用 `transcript.json`（实测 136.5s → 0.0s）。
+> ② **新增 `video_transcript`**：本地 **whisper.cpp ASR**（六档模型 tiny/base/small/medium/large-v3-turbo/large-v3，可在设置页按需下载）+ **硬字幕 OCR**（`ocrEngine` 默认 `auto`：本机 tesseract 优先、缺失时回退视觉模型；也可显式选 `local` / `vision`）。有官方字幕时直接复用，没有时才转写；同一视频二次调用复用 `transcript.json`（实测 136.5s → 0.0s）。
 > ③ **状态不再撒谎**：`subtitle` 改为 `{status:'ok'|'none'|'unavailable', reason, note, source}` 四态；`none` 表示“请求成功但确实没有字幕”，`unavailable` 一定带原因（`wbi-unavailable` / `needs-cookie` / `risk-control` / `fetch-failed`）。`note` 永不为 `null`。
 > ④ **probe 真探测**：`video_probe` 现在真的请求 playurl，返回 `streams.{via,hasVideo,hasAudio,width,height,videoCodec,audioTracks,videoTracks,formats}`，`recommended` 改为按“有无字幕 / 有无音频 / 模型是否支持图片”动态生成可执行建议。
 > ⑤ **其它**：`notes` 去重；弹幕标注为**弱证据**（`[danmaku·弱证据/audience]`，检索权重 1.0 → 0.35）；无文本时不再切 10 段空时间线；**优先使用系统 ffmpeg**（本机 8.1.2 优先于缓存的 4.1.0）；下载过的媒体可被 `probe`/`transcript` 复用；`video_ask` 支持中文单字检索。
@@ -39,22 +46,26 @@
 
 | 工具 | 用途 | 下载媒体 | 返回图片 |
 | --- | --- | --- | --- |
+| `video_read` | **默认入口（0.9.0）**：一次完成取流 → 自动转写（无字幕时）→ 抽帧（约 1 帧/分钟，8–20 帧）→ 抽取式章节 + 转写质量提示 + 覆盖度 + 逐帧字幕 | 首次 | 需图片模态 |
 | `video_probe` | 探明标题、时长、分辨率、音轨、字幕语言与条数、ffmpeg 状态、当前模型是否支持图片输入 | 否 | 否 |
 | `video_frames` | 按 `fps` / `times` / `scene` / `grid` 四种模式抽帧，逐帧附时间戳、最近字幕，可选弹幕与 caption；`grid` 把整段采样拼成一张联系表（1 张图代替 N 张） | 首次 | 需图片模态 |
-| `video_read` | 一次完成：取流 → 抽帧（默认 1fps、上限 8，硬上限 32）→ 逐帧字幕 → 时间轴字幕 → 证据集 | 首次 | 需图片模态 |
+| `video_read`（兼容参数） | 显式传 `fps`/`max_frames`/`transcribe="off"` 仍可用；`fps` 省略时按帧数密度计算 | 首次 | 需图片模态 |
 | `video_digest` | **纯文本**长视频摘要：把字幕（和 B 站弹幕）按时间分段成可读文本，不下载媒体、不花图片 token；没有字幕时会自动复用已生成的 ASR/OCR 文本 | 否 | 否 |
 | `video_ask` | **纯文本**时间轴检索：用问题检索字幕 + 弹幕（弹幕按弱证据降权），返回最相关的时间戳台词，再用 `video_frames mode="times"` 看画面 | 否 | 否 |
 | `video_transcript` | **纯文本**文本通道：没有字幕时用本地 whisper.cpp 做 ASR，或用视觉模型/本机 tesseract 对硬字幕做 OCR，产出带时间戳的台词；`mode="both"` 两路都跑并按质量择优；同时导出 SRT/VTT 侧车文件 | 首次 | 否 |
 | `video_clip` | 按 `start`/`end`（秒）从视频切出片段保存为本地文件：默认 stream-copy，失败自动重编码；产物在 `clips/` 下，默认单段上限 600 秒 | 首次 | 否 |
-| `video_scenes` | 场景切换检测（`video_frames mode="scene"` 的专用入口），每个切换点返回一张图 | 首次 | 需图片模态 |
 | `video_shots` | B 站自带 videoshot 关键帧精灵图（10×10 瓦片）裁切，一页图片得到多个关键帧，适合长视频低成本取帧 | 否（只取精灵图） | 需图片模态 |
 | `video_storyboard` | 分镜表：场景切点（候选过多时均匀抽稀、覆盖全片）→ 每镜时间范围、最近字幕、可选 caption，并返回画面 | 首次 | 需图片模态 |
-| `video_cache` | 查看 / 清理工作区 `.video-read` 产物缓存：`status` 列目录大小与过期，`prune` 删过期目录（`dry_run` 预览） | 否 | 否 |
+| `video_cache` | 查看 / 清理工作区 `.video-read` 产物缓存：`status` 列目录大小、过期与容量上限，`prune` 删过期或超容量的最旧目录（`dry_run` 预览，`max_bytes` 覆盖上限） | 否 | 否 |
 
 ### 典型调用
 
 ```text
-video_probe(source="https://www.bilibili.com/video/BV1xx411c7mD")
+video_read(source="https://www.bilibili.com/video/BV1xx411c7mD")        # 0.9.0 默认入口：自动转写 + 章节 + 覆盖度 + 帧
+video_read(source="BV1xx411c7mD", start=0, end=180, max_frames=6)        # 只看前 3 分钟
+video_read(source="BV1xx411c7mD", transcribe="off")                      # 只要画面，不转写
+video_probe(source="https://www.bilibili.com/video/BV1xx411c7mD")        # 只想先看元数据
+# —— 以下需要 toolSurface="full"（设置页「高级工具」开关）——
 video_read(source="BV1xx411c7mD", fps=1, max_frames=8, start=0, end=60)
 video_frames(source="D:\\clips\\demo.mp4", mode="times", times=[1.5, 12, 30.2])
 video_frames(source="...", mode="scene", max_frames=10)
@@ -81,7 +92,7 @@ video_read(source="https://cdn.example.com/clip.mp4?token=...", fps=0.2, max_fra
 插件带一个 Host 级设置页（`设置 → Video Reader`，无需任何前端构建步骤）：
 
 - **最近一次读取**：显示 `video_probe`/`video_digest`/`video_ask`/`video_shots`/`video_read`/`video_frames` 等全部工具的真实阶段（解析 → 下载 → 探测 → 抽帧 → 描述 → 弹幕 → 完成）、字节进度、帧数、视频标题、源与错误详情；空闲 30 秒 / 运行 2 秒自适应轮询（0.8.0 起空闲轮询放宽、响应未变化不重渲染），后台标签页暂停，断线保留旧数据并标注。
-- **配置**：按「阅读预算 / 下载与辅助模型 / 文本通道（字幕 / ASR / OCR）/ 产物与缓存」四组分区，字段级校验（非法值即时标红、保存聚焦第一个错误项），修改后新工具调用立即生效，并写入 `~/.dsh/cache/dsh-video-read/settings.json`。Cookie/yt-dlp 路径等敏感字段不在网页表单暴露。0.8.0 起 `asrEngine`、`asrModel`、`asrLanguage`、`ocrEngine`、`bilibiliQuality` 均为下拉选择，不再需要手输。
+- **配置**：按「阅读预算 / 下载与辅助模型 / 文本通道（字幕 / ASR / OCR）/ 产物与缓存」四组分区，字段级校验（非法值即时标红、保存聚焦第一个错误项），修改后新工具调用立即生效（`toolSurface` 同样立即生效：保存即重新注册工具面），并写入 `~/.dsh/cache/dsh-video-read/settings.json`。Cookie/yt-dlp 路径等敏感字段不在网页表单暴露。0.8.0 起 `asrEngine`、`asrModel`、`asrLanguage`、`ocrEngine`、`bilibiliQuality` 均为下拉选择，不再需要手输。
 - **ASR 模型管理**：面板顶部「语音识别模型」卡片列出六档 whisper 模型的体积与安装状态，点「下载」走后台任务（进度与失败原因就地显示，刷新页面不丢），已安装最大档会标为自动首选；已安装的行有「删除」按钮（二次确认，只删该模型并回报释放字节）；卡片同时显示共享 SenseVoice 是否可用及其占用，并提供「清理运行时缓存」清理 whisper 二进制/VAD/残留安装包（不动已安装 ffmpeg、whisper 模型与共享模型）。
 - **错误码**：所有失败路径返回结构化错误码（`E_FFMPEG_MISSING`、`E_RISK_CONTROL` 等），面板显示"码+人话"对照，完整对照见下方排查表。
 - **缓存**：分别显示工作区 `.video-read` 视频产物与全局 ffmpeg/yt-dlp 运行时；只清理超过保留期的工作区目录，先 dry-run 列出数量与字节，再显式确认，确认对话框关闭后焦点返回触发按钮。全局缓存快照只列前 5 大项，避免响应体膨胀。
@@ -93,7 +104,7 @@ video_read(source="https://cdn.example.com/clip.mp4?token=...", fps=0.2, max_fra
 
 - `video_digest`：把字幕按 `segment_seconds` 分段（自动放宽以不超过 `max_segments`），每段保留最多 40 条台词 + 8 条弹幕；返回 `digestText` 可直接阅读，适合 1–3 小时长视频先建立全局理解。每段标明 `已展示/总数`，不会把截薄后的文本说成完整字幕。
 - `video_ask`：本地关键词匹配与轻量排序（拉丁词 / 中文整词 + 二元组 + 单字 + 字幕权重 1.0 / 弹幕权重 0.35），不调用任何模型、不下载媒体；返回时间戳 + 文本 + 命中词，便于后续 `video_frames mode="times"` 定点看画面。
-- **没有字幕不再等于没有文本**：官方字幕为空时，两者都会自动复用该视频已生成的 `transcript/transcript.json`（ASR）或 `transcript/ocr.json`（硬字幕 OCR），并在 `notes` 与 `textSource` 里写明来源。没有文本时 `video_digest` 返回 `segments: []` + `evidenceStatus: "no-text-evidence"`，不再输出 10 段空时间线，`nextAction` 直接给出下一步该做什么（URL 来源推 `video_transcript`，本地文件才提 sidecar 字幕）。
+- **没有字幕不再等于没有文本**：官方字幕为空时，两者都会自动复用该视频已生成的 `transcript/transcript.json`（ASR）或 `transcript/ocr*.json`（硬字幕 OCR，按引擎/帧率/语言参数分档），并在 `notes` 与 `textSource` 里写明来源。没有文本时 `video_digest` 返回 `segments: []` + `evidenceStatus: "no-text-evidence"`，不再输出 10 段空时间线，`nextAction` 直接给出下一步该做什么（URL 来源推 `video_transcript`，本地文件才提 sidecar 字幕）。
 - 字幕状态是四态的：`status: "ok" | "none" | "unavailable"`，其中 `none` 表示“API 请求成功且确实没有字幕”，`unavailable` 一定带 `reason`（`wbi-unavailable` / `needs-cookie` / `risk-control` / `fetch-failed` / `not-checked`）和可读 `note`。`note` 不会是 `null`。
 
 ### 文本通道（ASR / OCR，0.6 新增）
@@ -184,6 +195,10 @@ plugin_manager(action="install_bundle", target="E:\\path\\to\\dsh-video-read")
 | `maxVideoMinutes` | `180` | 允许下载的视频时长上限（分钟） |
 | `maxMediaBytes` | `1200000000` | 允许下载的媒体字节上限（1.2GB） |
 | `cacheTtlDays` | `14` | 产物目录清理阈值（天） |
+| `cacheMaxBytes` | `2147483648` | 缓存容量上限（字节，默认 2 GiB，0 关闭）；超限时自动删除最久未使用的源目录，当前正在读取的目录受保护 |
+| `coverageMaxGapSec` | `30` | 画面覆盖警告阈值（秒）：平均间隔超过它，或最大间隔超过两倍，结果标记「稀疏抽查」并警告 |
+| `readAutoTranscribe` | `true` | `video_read` 遇到无官方字幕的视频时是否自动转写 |
+| `toolSurface` | `reader` | 注册的工具面：`reader` 注册 `video_read` / `video_probe` / `video_cache` / `video_run_status`；`full` 注册全部 11 个工具，保存后立即重新注册 |
 | `pruneArtifacts` | `true` | 每次取流顺手清理过期产物与旧帧 run |
 | `verifyFfmpegIntegrity` | `true` | 下载 ffmpeg npm tarball 时校验 `dist.integrity`（sha512） |
 | `digestSegmentSeconds` | `120` | `video_digest` 目标分段长度（秒） |
